@@ -1,0 +1,16 @@
+[package]
+name = "aegis-ipc"
+description = "The contract between the Aegis UI and the privileged networking service."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# CBOR rather than JSON: compact, self-describing, no floating-point ambiguity, and a strict
+# parser. Pure Rust, so it adds no toolchain requirements.
+ciborium = "0.2"
+
+[lints]
+workspace = true

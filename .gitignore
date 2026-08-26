@@ -39,3 +39,10 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# rust
+/target
+**/*.rs.bk
+
+# third-party driver binary - see docs/00-overview.md §1
+wintun.dll

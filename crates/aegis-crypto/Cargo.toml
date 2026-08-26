@@ -1,0 +1,41 @@
+[package]
+name = "aegis-crypto"
+description = "ATP/1 cryptography: Noise IK handshake, negotiable AEAD transport, key schedule."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+aegis-proto = { path = "../aegis-proto" }
+
+# Noise Protocol Framework. We use the standard Noise_IK pattern unmodified; `snow` is the
+# reference Rust implementation and we do not hand-roll the handshake state machine.
+# `risky-raw-split` exposes the two chaining keys after the handshake completes. We need them
+# because ATP/1 does its own transport framing: a negotiable AEAD, our own 96-bit nonce
+# (epoch || counter), and the packet header passed as associated data. Snow's own transport
+# mode supports none of those. This is the same split WireGuard-style protocols perform.
+snow = { version = "0.10", default-features = false, features = [
+    "default-resolver",
+    "default-resolver-crypto",
+    "std",
+    "risky-raw-split",
+] }
+
+# Transport AEADs. Both are negotiable per session (docs/05-tunnel-protocol.md §1).
+# The `aead` trait crate is used through their re-exports rather than as a direct dependency,
+# so the trait version can never drift from the implementations.
+chacha20poly1305 = "0.10"
+aes-gcm = "0.10"
+
+# Key schedule.
+hkdf = "0.12"
+sha2 = "0.10"
+blake2 = "0.10"
+
+zeroize = { version = "1", features = ["derive"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+subtle = "2"
+
+[lints]
+workspace = true

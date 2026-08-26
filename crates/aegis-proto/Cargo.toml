@@ -1,0 +1,16 @@
+[package]
+name = "aegis-proto"
+description = "ATP/1 wire format: headers, versioning, anti-replay. Shared by client and node."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Deliberately zero dependencies. This crate is pure logic: it must build and be
+# fuzzed/tested on any platform, offline, with no transitive supply chain.
+[dependencies]
+
+[dev-dependencies]
+
+[lints]
+workspace = true

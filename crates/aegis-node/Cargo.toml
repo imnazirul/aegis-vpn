@@ -1,0 +1,26 @@
+[package]
+name = "aegis-node"
+description = "Aegis edge node: ATP/1 listener, session table, IP pool, packet router."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+aegis-proto = { path = "../aegis-proto" }
+aegis-crypto = { path = "../aegis-crypto" }
+
+# No async runtime. The datapath is a tight blocking loop per worker over an SO_REUSEPORT
+# socket (docs/04-vpn-server.md §3) — that is the shape the kernel wants, and an async task
+# per packet would only add scheduling overhead. Tokio arrives with the control-plane client
+# and the port-forward relay in Phase 7, where the work really is concurrent I/O.
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "aegis-node"
+path = "src/bin/aegis_node.rs"
