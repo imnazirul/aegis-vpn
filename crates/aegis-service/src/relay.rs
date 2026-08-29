@@ -519,28 +519,52 @@ mod tests {
         (port, handle)
     }
 
-    fn free_port() -> u16 {
-        TcpListener::bind(loopback(0)).unwrap().local_addr().unwrap().port()
+    fn free_port(proto: WireProtocol) -> u16 {
+        match proto {
+            WireProtocol::Tcp => {
+                TcpListener::bind(loopback(0)).unwrap().local_addr().unwrap().port()
+            }
+            WireProtocol::Udp => {
+                UdpSocket::bind(loopback(0)).unwrap().local_addr().unwrap().port()
+            }
+        }
+    }
+
+    /// Start one relay on a port that is genuinely free, and return the spec that took it.
+    ///
+    /// `free_port` can only report a port that was free a moment ago. Tests run in parallel, so
+    /// another one can claim it in between — which is a flake in the test, not a fault in the
+    /// code under test. Retrying removes the race without weakening any assertion.
+    fn start_one(
+        mgr: &mut RelayManager,
+        id: ForwardId,
+        proto: WireProtocol,
+        target_port: u16,
+    ) -> RelaySpec {
+        for _ in 0..20 {
+            let spec = RelaySpec {
+                id,
+                proto,
+                bind: loopback(free_port(proto)),
+                target_host: "127.0.0.1".into(),
+                target_port,
+            };
+            if mgr.reconcile(std::slice::from_ref(&spec)).started == 1 {
+                return spec;
+            }
+        }
+        panic!("no port stayed free long enough to listen on");
     }
 
     #[test]
     fn tcp_traffic_reaches_the_local_application_and_comes_back() {
         let (target_port, server) = echo_server();
-        let public = free_port();
 
         let mut mgr = RelayManager::new();
-        let spec = RelaySpec {
-            id: 1,
-            proto: WireProtocol::Tcp,
-            bind: loopback(public),
-            target_host: "127.0.0.1".into(),
-            target_port,
-        };
-        let change = mgr.reconcile(std::slice::from_ref(&spec));
-        assert_eq!((change.started, change.failed), (1, 0));
+        let spec = start_one(&mut mgr, 1, WireProtocol::Tcp, target_port);
         assert_eq!(mgr.health(1), Some(RelayHealth::Listening));
 
-        let mut client = TcpStream::connect(loopback(public)).unwrap();
+        let mut client = TcpStream::connect(spec.bind).unwrap();
         client.write_all(b"hello").unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
         let mut got = String::new();
@@ -579,14 +603,7 @@ mod tests {
         // The supervisor calls this on every forward change. Restarting a listener because a
         // *different* forward was renamed would drop live connections.
         let mut mgr = RelayManager::new();
-        let spec = RelaySpec {
-            id: 1,
-            proto: WireProtocol::Tcp,
-            bind: loopback(free_port()),
-            target_host: "127.0.0.1".into(),
-            target_port: 9,
-        };
-        assert_eq!(mgr.reconcile(std::slice::from_ref(&spec)).started, 1);
+        let spec = start_one(&mut mgr, 1, WireProtocol::Tcp, 9);
         let again = mgr.reconcile(std::slice::from_ref(&spec));
         assert!(again.is_empty(), "an unchanged spec must be left alone");
         assert_eq!(mgr.len(), 1);
@@ -594,15 +611,8 @@ mod tests {
 
     #[test]
     fn a_removed_forward_stops_listening() {
-        let port = free_port();
         let mut mgr = RelayManager::new();
-        mgr.reconcile(&[RelaySpec {
-            id: 1,
-            proto: WireProtocol::Tcp,
-            bind: loopback(port),
-            target_host: "127.0.0.1".into(),
-            target_port: 9,
-        }]);
+        let port = start_one(&mut mgr, 1, WireProtocol::Tcp, 9).bind.port();
         assert_eq!(mgr.reconcile(&[]).stopped, 1);
         assert!(mgr.is_empty());
         assert!(mgr.health(1).is_none());
@@ -681,7 +691,7 @@ mod tests {
             RelaySpec {
                 id: 3,
                 proto: WireProtocol::Tcp,
-                bind: loopback(free_port()),
+                bind: loopback(free_port(WireProtocol::Tcp)),
                 target_host: "127.0.0.1".into(),
                 target_port: 9,
             },
@@ -711,23 +721,12 @@ mod tests {
             }
         });
 
-        let public = UdpSocket::bind(loopback(0)).unwrap().local_addr().unwrap().port();
         let mut mgr = RelayManager::new();
-        assert_eq!(
-            mgr.reconcile(&[RelaySpec {
-                id: 5,
-                proto: WireProtocol::Udp,
-                bind: loopback(public),
-                target_host: "127.0.0.1".into(),
-                target_port,
-            }])
-            .started,
-            1
-        );
+        let spec = start_one(&mut mgr, 5, WireProtocol::Udp, target_port);
 
         let client = UdpSocket::bind(loopback(0)).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        client.send_to(b"ping", loopback(public)).unwrap();
+        client.send_to(b"ping", spec.bind).unwrap();
 
         let mut buf = [0u8; 64];
         let (n, _) = client.recv_from(&mut buf).expect("a reply came back through the relay");

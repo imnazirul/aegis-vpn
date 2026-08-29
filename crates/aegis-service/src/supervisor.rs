@@ -40,9 +40,14 @@ use crate::tunnel::{Inbound, Tunnel, TunnelConfig, TunnelError, TunnelTx};
 /// Builds the virtual adapter once the node has told us what address to configure.
 ///
 /// `None` runs the tunnel without a datapath: the session is established and maintained but no
-/// traffic is captured. That is the mode a machine without a virtual adapter driver falls back
-/// to, and it is genuinely useful — it proves connectivity, authentication and routing policy
-/// independently of the driver question in `docs/00-overview.md` §1.
+/// traffic is captured. It proves connectivity, authentication and routing policy independently
+/// of the driver question in `docs/00-overview.md` §1, which is what makes it useful on a
+/// machine with no adapter driver.
+///
+/// It is **only** ever chosen deliberately, by `--no-adapter`. A factory that is present and
+/// then *fails* is a failed connection, not a fallback to this mode: a session that carries no
+/// traffic must never be reported as Connected, because from the UI that is indistinguishable
+/// from a working VPN while every packet still leaves over the user's own network.
 pub type DeviceFactory =
     Box<dyn Fn(&crate::tunnel::TunnelParams) -> io::Result<Box<dyn DataPlaneDevice>> + Send>;
 
@@ -713,6 +718,21 @@ fn resolve_node_ipv4(entry: &NodeEntry) -> io::Result<std::net::Ipv4Addr> {
         })
 }
 
+/// Turn an adapter failure into something the user can act on.
+///
+/// Access denied is by far the most common one and says nothing useful on its own: the service
+/// configures network interfaces, so it has to be elevated, and a user who launched the app
+/// normally has no way to guess that from "os error 5".
+fn explain_adapter(e: &io::Error) -> String {
+    if e.raw_os_error() == Some(5) || e.kind() == io::ErrorKind::PermissionDenied {
+        return "Aegis needs to run as Administrator to create its network adapter.".into();
+    }
+    if e.kind() == io::ErrorKind::NotFound {
+        return format!("the virtual adapter driver is not installed: {e}");
+    }
+    format!("could not create the network adapter: {e}")
+}
+
 /// Apply one control message from the node.
 fn handle_control_message(shared: &Arc<Shared>, control: &Arc<ControlHandle>, bytes: &[u8]) {
     let Ok(message) = aegis_control::decode(bytes) else {
@@ -938,18 +958,30 @@ fn run_session(
         Some(make) => match make(&params) {
             Ok(d) => Some(d),
             Err(e) => {
-                // A missing adapter is not a reason to tear down a working tunnel. Report it
-                // and carry on without a datapath: the session, its authentication and its
-                // routing policy are all still exercised.
-                shared.log(
-                    Severity::Warning,
-                    "dataplane",
-                    format!("no virtual adapter ({e}); running without traffic capture"),
-                );
-                None
+                // A session with no adapter carries nothing. Reporting it as Connected would
+                // tell the user their traffic is protected while every packet still goes out
+                // over their ISP — the worst lie a VPN client can tell, and one that looks
+                // exactly like success from the UI.
+                shared.log(Severity::Error, "dataplane", format!("no virtual adapter: {e}"));
+                shared.set_status(ConnectionStatus::Failed { reason: explain_adapter(&e) });
+                // Do not retry: a missing driver or missing privilege will still be missing in
+                // two seconds, and a reconnect loop would bury the reason.
+                *want = None;
+                return;
             }
         },
-        None => None,
+        // `--no-adapter`, asked for explicitly. The session and its authentication are still
+        // exercised, which is what that mode is for, but it is not a working VPN and the log
+        // says so on every session rather than only at startup.
+        None => {
+            shared.log(
+                Severity::Warning,
+                "dataplane",
+                "running without a virtual adapter: the tunnel is up but no traffic is being \
+                 routed through it",
+            );
+            None
+        }
     };
 
     // Steer the operating system into the tunnel. Without this the session exists but carries

@@ -236,10 +236,11 @@ pub fn start_service() -> io::Result<()> {
     let mut command = std::process::Command::new(&exe);
     command.arg("--console");
 
-    // Without a virtual adapter driver the service runs tunnel-only rather than failing, so
-    // this is not strictly needed — but passing it keeps a development run from touching the
-    // adapter unless it was asked to.
-    if std::env::var_os("AEGIS_WITH_ADAPTER").is_none() {
+    // No `--no-adapter`. It was here while the Wintun data plane was still being written, and
+    // it meant every service the app started came up tunnel-only: handshaking, taking an
+    // address, reporting Connected, and routing nothing. Set AEGIS_NO_ADAPTER to get that mode
+    // back deliberately.
+    if std::env::var_os("AEGIS_NO_ADAPTER").is_some() {
         command.arg("--no-adapter");
     }
 
