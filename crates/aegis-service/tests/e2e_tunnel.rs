@@ -18,7 +18,7 @@ use aegis_node::listener::Listener;
 use aegis_node::node::{Node, NodeConfig};
 use aegis_node::tun::PacketSink;
 use aegis_proto::inner::{checksum, proto, InnerPacket};
-use aegis_service::tunnel::{Tunnel, TunnelConfig, TunnelError};
+use aegis_service::tunnel::{Inbound, Tunnel, TunnelConfig, TunnelError};
 
 /// A packet sink wired to the test rather than to a kernel interface.
 ///
@@ -116,6 +116,33 @@ impl Harness {
             let _ = t.join();
         }
     }
+}
+
+/// Ask the node for something over the tunnel's control channel and wait for its answer.
+///
+/// This is the whole point of the design: forwarded ports are managed on the same
+/// authenticated, encrypted session that carries the traffic, not over a second channel that
+/// would need its own authentication and its own way of going wrong.
+fn control(tunnel: &mut Tunnel, request: aegis_control::Request) -> aegis_control::Response {
+    let bytes = aegis_control::encode(&aegis_control::ControlMessage::Request(request)).unwrap();
+    tunnel.send_control(&bytes).unwrap();
+    tunnel.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+
+    let mut buf = vec![0u8; 4096];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Inbound::Control(payload)) = tunnel.recv(&mut buf) {
+            if let Ok(aegis_control::ControlMessage::Response(r)) = aegis_control::decode(&payload)
+            {
+                return r;
+            }
+        }
+    }
+    panic!("the node never answered");
+}
+
+fn nat_rules(h: &Harness) -> Vec<aegis_node::nat::NatRule> {
+    h.listener.node().lock().unwrap().desired_nat().into_iter().collect()
 }
 
 /// Build a minimal IPv4 packet with a valid header checksum.
@@ -271,10 +298,11 @@ fn connecting_with_the_wrong_pinned_key_fails_without_an_oracle() {
 
 #[test]
 fn the_address_pool_refuses_to_overlap_and_reports_exhaustion() {
-    let mut cfg = NodeConfig::default();
-    cfg.pool_first = Ipv4Addr::new(10, 99, 1, 0);
-    cfg.pool_last = Ipv4Addr::new(10, 99, 1, 1); // exactly two addresses
-    let h = Harness::start(cfg);
+    let h = Harness::start(NodeConfig {
+        pool_first: Ipv4Addr::new(10, 99, 1, 0),
+        pool_last: Ipv4Addr::new(10, 99, 1, 1), // exactly two addresses
+        ..Default::default()
+    });
 
     let a = h.connect(StaticKeypair::generate().unwrap(), None).expect("first");
     let b = h.connect(StaticKeypair::generate().unwrap(), None).expect("second");
@@ -343,9 +371,7 @@ fn several_clients_are_isolated_from_each_other() {
 
 #[test]
 fn keepalives_are_sent_on_schedule_and_keep_the_session_alive() {
-    let mut cfg = NodeConfig::default();
-    cfg.keepalive_secs = 1;
-    let h = Harness::start(cfg);
+    let h = Harness::start(NodeConfig { keepalive_secs: 1, ..Default::default() });
 
     let mut tunnel = h.connect(StaticKeypair::generate().unwrap(), None).expect("connects");
     assert_eq!(tunnel.params().keepalive, Duration::from_secs(1));
@@ -384,4 +410,170 @@ fn a_disconnect_releases_the_session_immediately() {
         thread::sleep(Duration::from_millis(50));
     }
     panic!("the node did not drop the session on Disconnect");
+}
+
+#[test]
+fn a_reserved_port_becomes_a_kernel_rule_pointed_at_its_owner() {
+    // The forwarding datapath in one test: reserve a port over the tunnel, and the node should
+    // then want the kernel to send that port's inbound traffic to this device and no other.
+    let h = Harness::start(NodeConfig::default());
+    let mut tunnel = h.connect(StaticKeypair::generate().unwrap(), None).expect("connects");
+    let mine = tunnel.params().assigned_v4;
+
+    assert!(nat_rules(&h).is_empty(), "nothing is forwarded before anything is reserved");
+
+    let reply = control(
+        &mut tunnel,
+        aegis_control::Request::CreateForward {
+            request_id: 1,
+            public_port: Some(10_005),
+            protocol: aegis_control::Protocol::TcpUdp,
+            ip_layer: aegis_control::IpLayer::V4,
+        },
+    );
+    match &reply {
+        aegis_control::Response::Ack { error, forwards, .. } => {
+            assert!(error.is_none(), "the node refused: {error:?}");
+            assert_eq!(forwards.len(), 1);
+            assert_eq!(forwards[0].public_port, 10_005);
+        }
+        other => panic!("unexpected answer: {other:?}"),
+    }
+
+    let rules = nat_rules(&h);
+    assert_eq!(rules.len(), 2, "TCP and UDP are separate rules");
+    for rule in &rules {
+        assert_eq!(rule.public_port, 10_005);
+        assert_eq!(rule.client_v4, mine, "a forwarded port must point at its owner alone");
+    }
+
+    h.stop();
+}
+
+#[test]
+fn switching_a_forward_off_closes_the_port_in_the_kernel() {
+    // The switch in the UI has to mean something. A reservation kept but not carried is the
+    // difference between "nobody else can take my port" and "the Internet can reach me".
+    let h = Harness::start(NodeConfig::default());
+    let mut tunnel = h.connect(StaticKeypair::generate().unwrap(), None).expect("connects");
+
+    let created = control(
+        &mut tunnel,
+        aegis_control::Request::CreateForward {
+            request_id: 1,
+            public_port: Some(10_006),
+            protocol: aegis_control::Protocol::Tcp,
+            ip_layer: aegis_control::IpLayer::V4,
+        },
+    );
+    let aegis_control::Response::Ack { forwards, .. } = &created else {
+        panic!("unexpected answer: {created:?}")
+    };
+    let id = forwards[0].id;
+    assert_eq!(nat_rules(&h).len(), 1);
+
+    control(
+        &mut tunnel,
+        aegis_control::Request::SetForwardEnabled { request_id: 2, id, enabled: false },
+    );
+    assert!(nat_rules(&h).is_empty(), "a disabled forward must not stay open");
+
+    control(
+        &mut tunnel,
+        aegis_control::Request::SetForwardEnabled { request_id: 3, id, enabled: true },
+    );
+    assert_eq!(nat_rules(&h).len(), 1, "and switching it back on must reopen it");
+
+    h.stop();
+}
+
+#[test]
+fn a_forwarded_port_is_never_inherited_by_the_next_device() {
+    // The worst thing port forwarding can do is deliver one person's inbound traffic to
+    // someone else. That happens if a rule outlives the session it was written for, so the
+    // rule is derived from the live session table and disappears with it.
+    let h = Harness::start(NodeConfig::default());
+    let device = StaticKeypair::generate().unwrap();
+    let mut tunnel = h.connect(device.clone(), None).expect("connects");
+    let first_addr = tunnel.params().assigned_v4;
+
+    control(
+        &mut tunnel,
+        aegis_control::Request::CreateForward {
+            request_id: 1,
+            public_port: Some(10_007),
+            protocol: aegis_control::Protocol::Tcp,
+            ip_layer: aegis_control::IpLayer::V4,
+        },
+    );
+    assert_eq!(nat_rules(&h)[0].client_v4, first_addr);
+
+    tunnel.disconnect();
+    drop(tunnel);
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        nat_rules(&h).is_empty(),
+        "the port must close when its owner leaves, not point at whoever comes next"
+    );
+
+    // Somebody else connects and is given an address. They must not inherit the forward.
+    let other = h.connect(StaticKeypair::generate().unwrap(), None).expect("connects");
+    assert!(nat_rules(&h).is_empty(), "another device must never receive our inbound traffic");
+    drop(other);
+
+    // The owner comes back, on a different address, and the rule follows them.
+    let mut again = h.connect(device, None).expect("reconnects");
+    let second_addr = again.params().assigned_v4;
+    // Confirm the session: the node sends nothing to an address that has not proved itself.
+    again.send_keepalive().unwrap();
+    thread::sleep(Duration::from_millis(100));
+
+    let rules = nat_rules(&h);
+    assert_eq!(rules.len(), 1, "the reservation survived the disconnect");
+    assert_eq!(rules[0].client_v4, second_addr, "and now points at where the owner actually is");
+
+    h.stop();
+}
+
+#[test]
+fn a_device_cannot_reserve_a_port_another_device_holds() {
+    // Per-account isolation at the datapath level: two devices, one port, one winner, and no
+    // way for the loser to learn anything about the winner.
+    let h = Harness::start(NodeConfig::default());
+    let mut first = h.connect(StaticKeypair::generate().unwrap(), None).expect("connects");
+    let mut second = h.connect(StaticKeypair::generate().unwrap(), None).expect("connects");
+
+    let mine = first.params().assigned_v4;
+    control(
+        &mut first,
+        aegis_control::Request::CreateForward {
+            request_id: 1,
+            public_port: Some(10_008),
+            protocol: aegis_control::Protocol::Tcp,
+            ip_layer: aegis_control::IpLayer::V4,
+        },
+    );
+
+    let refused = control(
+        &mut second,
+        aegis_control::Request::CreateForward {
+            request_id: 1,
+            public_port: Some(10_008),
+            protocol: aegis_control::Protocol::Tcp,
+            ip_layer: aegis_control::IpLayer::V4,
+        },
+    );
+    match &refused {
+        aegis_control::Response::Ack { error, forwards, .. } => {
+            assert_eq!(*error, Some(aegis_control::ForwardError::PortUnavailable { port: 10_008 }));
+            assert!(forwards.is_empty(), "and it learns nothing about the holder");
+        }
+        other => panic!("unexpected answer: {other:?}"),
+    }
+
+    let rules = nat_rules(&h);
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].client_v4, mine, "the port still belongs to the device that took it");
+
+    h.stop();
 }

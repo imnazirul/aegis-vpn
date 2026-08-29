@@ -300,6 +300,177 @@ impl TransportSession {
     }
 }
 
+/// The sealing half of a split session.
+///
+/// Owns the send key, epoch and counter. Nothing here is touched by the receive path, so a
+/// sender thread and a receiver thread share no state and never contend — which is the whole
+/// reason for splitting (`docs/03-windows-client.md` §6).
+#[derive(Debug)]
+pub struct TxHalf {
+    session_id: u32,
+    key: SessionKey,
+    epoch: u32,
+    shard: u8,
+    seq: u64,
+    packets: u64,
+    bytes: u64,
+}
+
+impl TxHalf {
+    /// Seal one packet. See [`TransportSession::seal`].
+    ///
+    /// # Errors
+    /// [`CryptoError::BufferTooSmall`] or [`CryptoError::CounterExhausted`].
+    pub fn seal(&mut self, ptype: PacketType, plaintext: &[u8], out: &mut [u8]) -> Result<usize> {
+        let need = TransportSession::wire_len(plaintext.len());
+        if out.len() < need {
+            return Err(CryptoError::BufferTooSmall { need, got: out.len() });
+        }
+        let counter = make_counter(self.shard, self.seq).ok_or(CryptoError::CounterExhausted)?;
+
+        let mut flags = Flags::empty();
+        if self.epoch % 2 == 1 {
+            flags = flags.with(Flags::KEY_EPOCH_ODD);
+        }
+        let header = Header::new(ptype, self.session_id, counter, flags);
+
+        let (hdr_buf, body) = out.split_at_mut(HEADER_LEN);
+        hdr_buf.copy_from_slice(&header.encode());
+        body[..plaintext.len()].copy_from_slice(plaintext);
+        let sealed = self.key.seal(self.epoch, counter, hdr_buf, body, plaintext.len())?;
+
+        self.seq += 1;
+        self.packets += 1;
+        self.bytes += plaintext.len() as u64;
+        Ok(HEADER_LEN + sealed)
+    }
+
+    /// Packets and plaintext bytes sealed so far.
+    #[must_use]
+    pub const fn counters(&self) -> (u64, u64) {
+        (self.packets, self.bytes)
+    }
+
+    /// Whether a rekey is due on the send side.
+    #[must_use]
+    pub fn needs_rekey(&self, max_packets: u64, max_bytes: u64) -> bool {
+        self.seq >= max_packets
+            || self.bytes >= max_bytes
+            || self.seq >= aegis_proto::COUNTER_MAX_PER_SHARD / 2
+    }
+}
+
+/// The opening half of a split session.
+#[derive(Debug)]
+pub struct RxHalf {
+    session_id: u32,
+    recv: RecvEpoch,
+    recv_prev: Option<RecvEpoch>,
+    packets: u64,
+    bytes: u64,
+    auth_failures: u64,
+    replays: u64,
+    malformed: u64,
+}
+
+impl RxHalf {
+    /// Open one packet. See [`TransportSession::open`].
+    ///
+    /// # Errors
+    /// [`CryptoError::Proto`], [`CryptoError::Authentication`] or [`CryptoError::Replay`] —
+    /// all of which mean the same thing to the caller: drop it and send nothing.
+    pub fn open<'a>(&mut self, wire: &'a mut [u8]) -> Result<(Header, &'a [u8])> {
+        let header = match Header::decode(wire) {
+            Ok((h, _)) => h,
+            Err(e) => {
+                self.malformed += 1;
+                return Err(e.into());
+            }
+        };
+
+        if header.session_id != self.session_id || !header.ptype.is_sealed() {
+            self.malformed += 1;
+            return Err(CryptoError::Authentication);
+        }
+
+        let want_odd = header.flags.key_epoch_is_odd();
+        let epoch: &mut RecvEpoch = if (self.recv.number % 2 == 1) == want_odd {
+            &mut self.recv
+        } else if let Some(prev) =
+            self.recv_prev.as_mut().filter(|p| (p.number % 2 == 1) == want_odd)
+        {
+            prev
+        } else {
+            self.auth_failures += 1;
+            return Err(CryptoError::Authentication);
+        };
+
+        if !epoch.replay.precheck(header.counter) {
+            self.replays += 1;
+            return Err(CryptoError::Replay(aegis_proto::ReplayError::TooOld {
+                counter: header.counter,
+                highest: epoch.replay.highest().unwrap_or(0),
+            }));
+        }
+
+        let (hdr_buf, body) = wire.split_at_mut(HEADER_LEN);
+        let plaintext_len = match epoch.key.open(epoch.number, header.counter, hdr_buf, body) {
+            Ok(n) => n,
+            Err(e) => {
+                self.auth_failures += 1;
+                return Err(e);
+            }
+        };
+        if let Err(e) = epoch.replay.commit(header.counter) {
+            self.replays += 1;
+            return Err(CryptoError::Replay(e));
+        }
+
+        self.packets += 1;
+        self.bytes += plaintext_len as u64;
+        Ok((header, &body[..plaintext_len]))
+    }
+
+    /// Packets opened, bytes opened, and packets refused.
+    #[must_use]
+    pub const fn counters(&self) -> (u64, u64, u64) {
+        (self.packets, self.bytes, self.auth_failures + self.replays + self.malformed)
+    }
+}
+
+impl TransportSession {
+    /// Split into independent sending and receiving halves.
+    ///
+    /// The two share no state, so the client's two packet pumps — OS→tunnel and tunnel→OS —
+    /// run without a lock between them. Rekeying a split session is a Phase 6 concern: it
+    /// needs a rendezvous between the halves, and until then a session is re-established
+    /// rather than rotated in place.
+    #[must_use]
+    pub fn split(self) -> (TxHalf, RxHalf) {
+        (
+            TxHalf {
+                session_id: self.session_id,
+                key: self.send_key,
+                epoch: self.send_epoch,
+                shard: self.send_shard,
+                seq: self.send_seq,
+                packets: self.stats.tx_packets,
+                bytes: self.stats.tx_bytes,
+            },
+            RxHalf {
+                session_id: self.session_id,
+                recv: self.recv,
+                recv_prev: self.recv_prev,
+                packets: self.stats.rx_packets,
+                bytes: self.stats.rx_bytes,
+                auth_failures: self.stats.rx_auth_failures,
+                replays: self.stats.rx_replays,
+                malformed: self.stats.rx_malformed,
+            },
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,6 +687,47 @@ mod tests {
         assert!(!client.needs_rekey(1000, 1 << 30));
         assert!(client.needs_rekey(0, u64::MAX), "packet limit trips it");
         assert!(client.needs_rekey(u64::MAX, 0), "byte limit trips it");
+    }
+
+    #[test]
+    fn split_halves_behave_like_the_whole_session() {
+        let algo = AeadAlgorithm::ChaCha20Poly1305;
+        let (ik, rk) = handshake_keys();
+        let (mut tx, _) = TransportSession::new(SESSION_ID, algo, ik).split();
+        let (_, mut rx) = TransportSession::new(SESSION_ID, algo, rk).split();
+
+        for i in 0..64u64 {
+            let payload = format!("packet {i}");
+            let mut buf = vec![0u8; TransportSession::wire_len(payload.len())];
+            let n = tx.seal(PacketType::Data, payload.as_bytes(), &mut buf).unwrap();
+            let (h, pt) = rx.open(&mut buf[..n]).unwrap();
+            assert_eq!(h.counter, i, "the split half must keep counting");
+            assert_eq!(pt, payload.as_bytes());
+        }
+        assert_eq!(tx.counters().0, 64);
+        assert_eq!(rx.counters().0, 64);
+        assert_eq!(rx.counters().2, 0, "nothing was refused");
+    }
+
+    #[test]
+    fn a_split_receiver_still_refuses_replays_and_forgeries() {
+        let algo = AeadAlgorithm::ChaCha20Poly1305;
+        let (ik, rk) = handshake_keys();
+        let (mut tx, _) = TransportSession::new(SESSION_ID, algo, ik).split();
+        let (_, mut rx) = TransportSession::new(SESSION_ID, algo, rk).split();
+
+        let mut buf = vec![0u8; TransportSession::wire_len(4)];
+        let n = tx.seal(PacketType::Data, b"once", &mut buf).unwrap();
+        let captured = buf[..n].to_vec();
+
+        rx.open(&mut buf[..n]).unwrap();
+        let mut again = captured.clone();
+        assert!(matches!(rx.open(&mut again), Err(CryptoError::Replay(_))));
+
+        let mut forged = captured;
+        *forged.last_mut().unwrap() ^= 0xFF;
+        assert_eq!(rx.open(&mut forged), Err(CryptoError::Authentication));
+        assert_eq!(rx.counters().2, 2);
     }
 
     #[test]

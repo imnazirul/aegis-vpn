@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Rust build output: cargo emits generated JS under src-tauri/target that is not ours.
+    "src-tauri/target/**",
   ]),
 ]);
 

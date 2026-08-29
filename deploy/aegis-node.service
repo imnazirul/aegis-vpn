@@ -1,0 +1,47 @@
+[Unit]
+Description=Aegis VPN edge node
+After=network-online.target aegis-nft.service
+Wants=network-online.target
+Requires=aegis-tun.service aegis-nft.service
+After=aegis-tun.service aegis-nft.service
+
+[Service]
+Type=simple
+User=aegis
+Group=aegis
+ExecStart=/usr/local/bin/aegis-node \
+    --listen 0.0.0.0:51820 \
+    --tun aegis0 \
+    --key /etc/aegis/node.key \
+    --gateway 10.99.0.1 \
+    --public-ip PUBLIC_IP_HERE \
+    --dns 1.1.1.1,1.0.0.1 \
+    --nat nft
+Restart=always
+RestartSec=2
+
+# The TUN device is owned by the aegis user, so no capability is needed to open it.
+#
+# CAP_NET_ADMIN is needed for exactly one thing: updating the two nftables maps that point a
+# forwarded public port at its owner's tunnel address. That is a real privilege increase on a
+# process that parses hostile packets, and it is the price of doing the redirect in the kernel
+# rather than proxying every byte through userspace and destroying the client's view of the
+# remote address. It is bounded as tightly as systemd allows: this is the only capability the
+# process may ever hold, and it cannot acquire more.
+#
+# Run with `--nat none` to drop the capability entirely. Port reservations still work; inbound
+# traffic to them does not.
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/etc/aegis
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

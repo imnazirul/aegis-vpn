@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 aegis-proto = { path = "../aegis-proto" }
 aegis-crypto = { path = "../aegis-crypto" }
+aegis-control = { path = "../aegis-control" }
 
 # No async runtime. The datapath is a tight blocking loop per worker over an SO_REUSEPORT
 # socket (docs/04-vpn-server.md §3) — that is the shape the kernel wants, and an async task

@@ -16,8 +16,10 @@
 #![deny(missing_docs)]
 
 pub mod listener;
+pub mod nat;
 pub mod node;
 pub mod pool;
+pub mod portfwd;
 pub mod session;
 pub mod tun;
 

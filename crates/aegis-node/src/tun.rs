@@ -128,6 +128,20 @@ mod linux {
 
             Ok(Self { file: std::fs::File::from(owned), name: name.to_owned() })
         }
+
+        /// Another handle onto the *same* queue.
+        ///
+        /// This is not the same as opening the device again. A second `TUNSETIFF` attaches a
+        /// second queue, and the kernel then spreads arriving packets across every attached
+        /// queue — so packets delivered to a queue nobody reads are simply lost. Duplicating
+        /// the descriptor gives the reader and the writer one queue between them, which is
+        /// what we actually want.
+        ///
+        /// # Errors
+        /// If the descriptor cannot be duplicated.
+        pub fn try_clone(&self) -> io::Result<Self> {
+            Ok(Self { file: self.file.try_clone()?, name: self.name.clone() })
+        }
     }
 
     impl PacketSink for LinuxTun {

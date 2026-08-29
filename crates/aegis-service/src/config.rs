@@ -194,6 +194,17 @@ pub fn load_or_create_device_key() -> io::Result<StaticKeypair> {
     Ok(keys)
 }
 
+/// Drop a UTF-8 byte-order mark if one is present.
+///
+/// Windows PowerShell's `Set-Content -Encoding utf8` writes a BOM, and so do Notepad and most
+/// Windows editors. JSON parsers reject it with "expected value at line 1 column 1" — an error
+/// that says nothing about three invisible bytes at the start of the file. Anyone editing this
+/// config by hand on Windows will hit it, so tolerate it rather than making them find out.
+#[must_use]
+pub fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 /// Hex-encode bytes.
 #[must_use]
 pub fn encode_hex(b: &[u8]) -> String {
@@ -212,6 +223,24 @@ pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_byte_order_mark_does_not_break_parsing() {
+        // Every Windows editor writes one, and PowerShell's `-Encoding utf8` does too. A
+        // config the user typed by hand must still load.
+        let with_bom = "\u{feff}{\"version\":1}";
+        assert!(
+            serde_json::from_str::<Config>(with_bom).is_err(),
+            "a BOM really does break the parser — that is why stripping it matters"
+        );
+        let cfg: Config = serde_json::from_str(strip_bom(with_bom)).expect("parses once stripped");
+        assert_eq!(cfg.version, 1);
+    }
+
+    #[test]
+    fn text_without_a_bom_is_untouched() {
+        assert_eq!(strip_bom("{\"version\":1}"), "{\"version\":1}");
+    }
 
     #[test]
     fn hex_roundtrips() {

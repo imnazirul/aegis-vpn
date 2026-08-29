@@ -5,12 +5,18 @@
 //! and can only make requests over an authenticated named pipe
 //! (`docs/03-windows-client.md` §7).
 //!
-//! Build status: **Phase 1 / prototype P1** — datapath only. See `docs/11-roadmap.md`.
+//! Build status: **Phase 3** — tunnel, supervisor and IPC are working; the virtual
+//! adapter, routing, DNS and the kill switch are next. See `docs/11-roadmap.md`.
 
 #![deny(missing_docs)]
 
+pub mod config;
 pub mod dataplane;
+pub mod forwards;
+pub mod ipc;
+pub mod supervisor;
 pub mod tunnel;
 
 #[cfg(windows)]
 pub mod netcfg;
+pub mod relay;

@@ -180,9 +180,15 @@ impl Ipv4Pool {
 
     /// Release a device's address into quarantine.
     ///
+    /// The device → address mapping is **kept** until the quarantine expires. That is what
+    /// makes the reclaim in [`Ipv4Pool::acquire`] work: a device that reconnects during its own
+    /// quarantine gets its address straight back, which is safe precisely because any residual
+    /// traffic still arriving for it belongs to that device. Dropping the mapping here would
+    /// silently renumber every client that reconnects quickly — the common case.
+    ///
     /// Returns the address that was released, if any.
     pub fn release(&mut self, device: &DeviceId, now: Instant) -> Option<Ipv4Addr> {
-        let raw = self.by_device.remove(device)?;
+        let raw = *self.by_device.get(device)?;
         let until = now + self.quarantine_for;
         if let Some(lease) = self.leases.get_mut(&raw) {
             lease.quarantined_until = Some(until);
@@ -201,9 +207,16 @@ impl Ipv4Pool {
                 break;
             }
             self.quarantine.pop_front();
+
             // Only actually free it if it was not reclaimed in the meantime.
-            if self.leases.get(&raw).is_some_and(|l| l.quarantined_until.is_some()) {
+            let expired = self.leases.get(&raw).filter(|l| l.quarantined_until.is_some()).copied();
+            if let Some(lease) = expired {
                 self.leases.remove(&raw);
+                // The owner loses its claim at the same moment, so a later reconnect gets a
+                // fresh address rather than one that is now in the free list.
+                if self.by_device.get(&lease.device) == Some(&raw) {
+                    self.by_device.remove(&lease.device);
+                }
                 self.free.push_back(raw);
             }
         }

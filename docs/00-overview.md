@@ -21,6 +21,7 @@ written. Read in this order:
 | 10 | `10-build-deploy.md` | Build, signing, packaging, deployment |
 | 11 | `11-roadmap.md` | Phased roadmap mapped to your Phase 1–12, with prototype specs |
 | 12 | `12-limitations.md` | **Read this first if you read nothing else** |
+| 13 | `13-deploy-node.md` | Copy-paste runbook for standing up an edge node on EC2 or any VPS |
 
 ---
 

@@ -81,13 +81,15 @@ fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
-fn last_error(context: &str) -> io::Error {
+/// The last Win32 error, with its code intact.
+///
+/// Deliberately *not* wrapped in a message: `io::Error::new` discards the raw OS code, and
+/// callers need it to tell "you are not Administrator" (5) apart from every other failure.
+/// Context belongs at the layer that reports to a human, not here.
+fn last_error() -> io::Error {
     // SAFETY: GetLastError reads thread-local state and has no preconditions.
     let code = unsafe { GetLastError() };
-    io::Error::new(
-        io::Error::from_raw_os_error(code as i32).kind(),
-        format!("{context} (win32 error {code})"),
-    )
+    io::Error::from_raw_os_error(code as i32)
 }
 
 impl WintunApi {
@@ -117,7 +119,7 @@ impl WintunApi {
                      See docs/00-overview.md §1 for the driver decision this depends on. \
                      ({})",
                     explicit_path.map(|p| format!(" from {p}")).unwrap_or_default(),
-                    last_error("LoadLibraryExW")
+                    last_error()
                 ),
             ));
         }
@@ -260,13 +262,13 @@ impl WintunDevice {
         // null (documented as "derive one") or points to a GUID that outlives the call.
         let adapter = unsafe { (api.create_adapter)(wname.as_ptr(), wtype.as_ptr(), guid_ptr) };
         if adapter.is_null() {
-            return Err(last_error("WintunCreateAdapter"));
+            return Err(last_error());
         }
 
         // SAFETY: `adapter` is a live handle returned above.
         let session = unsafe { (api.start_session)(adapter, RING_CAPACITY) };
         if session.is_null() {
-            let err = last_error("WintunStartSession");
+            let err = last_error();
             // SAFETY: `adapter` is live and not yet consumed by any session.
             unsafe { (api.close_adapter)(adapter) };
             return Err(err);
@@ -344,7 +346,7 @@ impl DataPlaneDevice for WintunDevice {
             // SAFETY: reads thread-local error state.
             let err = unsafe { GetLastError() };
             if err != ERROR_NO_MORE_ITEMS {
-                return Err(last_error("WintunReceivePacket"));
+                return Err(last_error());
             }
 
             // Ring is empty. Sleep on the driver's event, waking periodically so a shutdown
@@ -352,7 +354,7 @@ impl DataPlaneDevice for WintunDevice {
             // SAFETY: `read_event` is a live event handle owned by the session.
             let rc = unsafe { WaitForSingleObject(self.read_event, READ_POLL_MS) };
             if rc == WAIT_FAILED {
-                return Err(last_error("WaitForSingleObject"));
+                return Err(last_error());
             }
         }
     }
@@ -370,7 +372,7 @@ impl DataPlaneDevice for WintunDevice {
         if slot.is_null() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                format!("send ring full ({})", last_error("WintunAllocateSendPacket")),
+                format!("send ring full ({})", last_error()),
             ));
         }
 

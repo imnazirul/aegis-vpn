@@ -1,26 +1,85 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
-
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --background: #f6f7f9;
+  --surface: #ffffff;
+  --surface-2: #f1f3f5;
+  --border: #e2e5ea;
+  --foreground: #12151a;
+  --muted: #5c6672;
+  --accent: #2f6df6;
+  --ok: #12874a;
+  --warn: #a86300;
+  --danger: #c02c2c;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+    --background: #0b0d10;
+    --surface: #14171c;
+    --surface-2: #1b1f26;
+    --border: #262c35;
+    --foreground: #e8ecf1;
+    --muted: #939eab;
+    --accent: #5b8dff;
+    --ok: #35d07f;
+    --warn: #f0b429;
+    --danger: #ff6b6b;
   }
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-border: var(--border);
+  --color-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-danger: var(--danger);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+html,
+body {
+  height: 100%;
 }
 
 body {
   background: var(--background);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  /* The window chrome is the app's chrome; text selection on labels reads as a bug. */
+  user-select: none;
+}
+
+/* ...but anything the user may need to copy stays selectable. */
+.selectable,
+code,
+pre {
+  user-select: text;
+}
+
+/* A steady pulse for "working on it" states. Reduced-motion users get a static dot. */
+@keyframes aegis-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.pulse {
+  animation: aegis-pulse 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse {
+    animation: none;
+  }
 }

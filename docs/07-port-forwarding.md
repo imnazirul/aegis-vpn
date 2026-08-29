@@ -962,6 +962,70 @@ own milestones. **PF1–PF3 depend on Phases 1–4 being complete** (tunnel carr
 Each milestone ships with: unit tests, an integration test against a real node in the lab, and
 an abuse test (what happens when someone points a flood at it).
 
+### 18.1 As built — PF2, PF3 and PF5
+
+Shipped, on the self-hosted single-node deployment (`13-deploy-node.md`). PF0/PF1 are folded
+into the node itself rather than a separate control plane, for the reason set out in the
+`aegis_control` module docs: until Phase 9 there are no accounts, and the device key **is** the
+account.
+
+**On the node** (`crates/aegis-node/src/nat.rs`)
+
+The registry is the authority for who holds a port; `Node::desired_nat` renders it, joined
+against the *live session table*, into a set of `(protocol, port) -> tunnel address` rules.
+`NatSync` then makes the kernel agree with that set, using two nftables maps that
+`deploy/aegis-node.nft` declares empty:
+
+```
+map fwd4_tcp { type inet_service : ipv4_addr }
+map fwd4_udp { type inet_service : ipv4_addr }
+
+chain prerouting {
+    type nat hook prerouting priority dstnat;
+    iifname "aegis0" return
+    meta l4proto tcp dnat ip to tcp dport map @fwd4_tcp
+    meta l4proto udp dnat ip to udp dport map @fwd4_udp
+}
+```
+
+Three properties this shape buys, each with a test in `nat.rs` or `e2e_tunnel.rs`:
+
+* **A port cannot outlive its owner's session.** The rule set is derived, not accumulated, so a
+  device that disconnects takes its rules with it on the next pass. This is the property that
+  stops one user's inbound traffic reaching another after an address is recycled.
+* **No per-forward filter rule.** `ct status dnat` in the forward chain opens exactly what
+  prerouting redirected, so there is no window in which a filter rule and a map entry disagree.
+* **It repairs itself.** Any failure discards the cached state, and every 30th pass rewrites the
+  maps wholesale — because reloading `nftables.conf` for unrelated reasons recreates our table
+  empty and tells nobody.
+
+The node needs `CAP_NET_ADMIN` for this and nothing else. `--nat none` drops it entirely:
+reservations still work, inbound traffic to them does not, and `traffic_ready` reports `false`
+so no client claims otherwise.
+
+**On the client** (`crates/aegis-service/src/relay.rs`)
+
+Two delivery modes, because neither is right for every case (§7):
+
+| | Direct | Relay |
+|---|---|---|
+| What runs | nothing — Windows delivers the packet | a listener on the tunnel address |
+| Application sees | the Internet peer's real address | the tunnel address |
+| Reaches `127.0.0.1` | no | yes |
+| Different local port | no | yes |
+| Another machine on the LAN | no | yes |
+
+Direct is not a degraded relay; it is the transparent path, and it is the only one that
+preserves the peer address. Relay is not an implementation shortcut; it is the **only** way to
+reach an application bound to loopback, because a packet addressed to `127.0.0.1` cannot be
+injected into the adapter — Windows discards loopback-destined packets arriving on a real
+interface, as every other operating system does.
+
+An empty `local_host` selects direct. The relay re-checks the resolved target on every
+connection, not once at configuration time: a name that resolved to `192.168.1.10` this morning
+can resolve to a public address now, and a forward that quietly became an open Internet relay is
+the failure this must not have.
+
 ---
 
 ## 19. Known limitations, stated up front
@@ -985,6 +1049,24 @@ an abuse test (what happens when someone points a flood at it).
    it must, to route them. It does not see contents (TLS end to end between the peer and the
    user's service) and it never sees the user's LAN addressing (D1). Say this accurately in the
    privacy policy.
-7. **IPv6 forwarding quality depends on the VPS provider.** With a routed prefix it is cleaner
+7. **The relay hides the peer address from the local application.** An application behind a
+   relayed forward sees every connection coming from the tunnel address, so it cannot log, rate
+   limit or ban by source. Direct delivery preserves the address; it requires the application to
+   listen on the tunnel address on exactly the public port. This is a real trade-off with no
+   third option: preserving the address means not terminating the connection, and not
+   terminating the connection means not being able to reach loopback.
+8. **Reservations live in the node's memory.** Restarting `aegis-node` releases every port,
+   including the quarantine that stops another device taking one. Clients re-reserve on their
+   next connection, but they may not get the same number back. Persisting the registry is
+   PF8 work.
+9. **The forward range is 10000–32000, not 10000–60000.** The kernel draws masquerade source
+   ports from the local ephemeral range (32768–60999) and Docker publishes containers into it.
+   Handing those numbers out as forwarded ports would put the node in a collision with the rest
+   of the host for no benefit.
+10. **`CAP_NET_ADMIN` on a packet-parsing daemon.** The node needs it to update the nftables
+   maps. It is bounded by `CapabilityBoundingSet` to that one capability and nothing more, and
+   the alternative — a userspace proxy on the node — costs the peer address for every user and
+   far more CPU. Stated so it is a decision on the record rather than an accident.
+11. **IPv6 forwarding quality depends on the VPS provider.** With a routed prefix it is cleaner
    than IPv4 (no DNAT at all, just a filter rule). With a single `/128` it needs NAT66, which is
    worse than IPv4 NAT. With no v6, `ip_layer` v6 rules degrade with a visible notice.

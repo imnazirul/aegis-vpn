@@ -5,10 +5,15 @@
 //! reports failures as text. These calls return real error codes
 //! (`docs/03-windows-client.md` §2).
 //!
-//! Phase 1 scope: address assignment and MTU. The routing table, DNS/NRPT and the rollback
-//! journal arrive in Phase 3 (`docs/03-windows-client.md` §4).
+//! Nothing here is applied directly by the rest of the service: every change goes through
+//! [`journal::Journal`], which records how to undo it and persists that record, so a crash
+//! cannot leave the machine's routing or DNS permanently altered.
 
 #![allow(unsafe_code)] // FFI boundary. Every unsafe block carries a SAFETY note.
+
+pub mod dns;
+pub mod journal;
+pub mod routes;
 
 use std::io;
 use std::net::Ipv4Addr;
@@ -21,7 +26,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
-fn check(rc: u32, context: &str) -> io::Result<()> {
+pub(crate) fn check(rc: u32, context: &str) -> io::Result<()> {
     if rc == NO_ERROR {
         Ok(())
     } else {

@@ -1,0 +1,17 @@
+[Unit]
+Description=Aegis nftables rules
+After=network-pre.target
+Before=network-online.target aegis-node.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Loads ONLY the `inet aegis` table. Deliberately not added to /etc/nftables.conf, which
+# begins with `flush ruleset` — on a host running anything else, that would wipe firewall
+# rules belonging to other services.
+ExecStart=/usr/sbin/nft -f /etc/aegis/aegis-node.nft
+ExecStop=/usr/sbin/nft delete table inet aegis
+
+[Install]
+WantedBy=multi-user.target

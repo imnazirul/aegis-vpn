@@ -1,0 +1,22 @@
+[Unit]
+Description=Aegis TUN device
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Persistent and owned by the aegis user, so the node process needs no privileges to open it
+# and the address survives a node restart.
+#
+# `multi_queue` is required, not optional: the node opens the device twice — one handle for
+# the reader, one for the writer — and a second open of a single-queue TUN fails. Attaching a
+# multi-queue handle to a device created without the flag fails with EINVAL, which is the
+# other half of the same mismatch.
+ExecStart=/sbin/ip tuntap add dev aegis0 mode tun multi_queue user aegis
+ExecStart=/sbin/ip addr add 10.99.0.1/16 dev aegis0
+ExecStart=/sbin/ip link set aegis0 mtu 1420 up
+ExecStop=/sbin/ip link del aegis0
+
+[Install]
+WantedBy=multi-user.target

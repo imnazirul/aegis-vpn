@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+aegis-control = { path = "../aegis-control" }
 serde = { version = "1", features = ["derive"] }
 # CBOR rather than JSON: compact, self-describing, no floating-point ambiguity, and a strict
 # parser. Pure Rust, so it adds no toolchain requirements.

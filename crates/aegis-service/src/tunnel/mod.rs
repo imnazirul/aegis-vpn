@@ -322,29 +322,46 @@ impl Tunnel {
         Ok(())
     }
 
-    /// Receive and open one packet, copying the inner IP packet into `buf`.
+    /// Receive and open one packet, classifying what came out.
     ///
-    /// Returns `Ok(None)` for anything that was handled internally or dropped — a keepalive, a
-    /// control message, a forgery, a replay. The caller loops rather than treating it as an
-    /// error, because on a hostile network drops are routine.
+    /// A data packet's payload is copied into `buf`; a control message is returned owned.
+    /// [`Inbound::Nothing`] covers everything handled internally or dropped — a keepalive, a
+    /// forgery, a replay. The caller loops rather than treating it as an error, because on a
+    /// hostile network drops are routine.
     ///
     /// # Errors
     /// [`TunnelError::Io`] on socket failure, including a read timeout.
-    pub fn recv_inner(&mut self, buf: &mut [u8]) -> Result<Option<usize>, TunnelError> {
+    pub fn recv(&mut self, buf: &mut [u8]) -> Result<Inbound, TunnelError> {
         let mut wire = [0u8; MAX_PACKET_LEN];
         let n = self.socket.recv(&mut wire)?;
 
         let Ok((header, plaintext)) = self.session.open(&mut wire[..n]) else {
-            return Ok(None);
+            return Ok(Inbound::Nothing);
         };
-        if header.ptype != PacketType::Data {
-            return Ok(None);
+        match header.ptype {
+            PacketType::Data if plaintext.len() <= buf.len() => {
+                buf[..plaintext.len()].copy_from_slice(plaintext);
+                Ok(Inbound::Data(plaintext.len()))
+            }
+            // Control messages are rare and small, so owning one costs nothing and keeps the
+            // borrow of the receive buffer from leaking into the caller.
+            PacketType::Control => Ok(Inbound::Control(plaintext.to_vec())),
+            _ => Ok(Inbound::Nothing),
         }
-        if plaintext.len() > buf.len() {
-            return Ok(None);
+    }
+
+    /// Receive one inner IP packet, ignoring anything else.
+    ///
+    /// Control messages seen by this method are **discarded**. A caller that manages forwarded
+    /// ports must use [`Tunnel::recv`], or split the tunnel and use [`TunnelRx::recv`].
+    ///
+    /// # Errors
+    /// [`TunnelError::Io`], including a read timeout.
+    pub fn recv_inner(&mut self, buf: &mut [u8]) -> Result<Option<usize>, TunnelError> {
+        match self.recv(buf)? {
+            Inbound::Data(n) => Ok(Some(n)),
+            Inbound::Control(_) | Inbound::Nothing => Ok(None),
         }
-        buf[..plaintext.len()].copy_from_slice(plaintext);
-        Ok(Some(plaintext.len()))
     }
 
     /// Send a keepalive if the session has been quiet for its interval.
@@ -380,6 +397,17 @@ impl Tunnel {
         Ok(())
     }
 
+    /// Send a control message over the whole tunnel.
+    ///
+    /// # Errors
+    /// [`TunnelError::Crypto`] or [`TunnelError::Io`].
+    pub fn send_control(&mut self, message: &[u8]) -> Result<(), TunnelError> {
+        let n = self.session.seal(PacketType::Control, message, &mut self.scratch)?;
+        self.socket.send(&self.scratch[..n])?;
+        self.last_sent = Instant::now();
+        Ok(())
+    }
+
     /// Tell the node we are going away, so it releases the session immediately instead of
     /// waiting out the grace period.
     ///
@@ -396,5 +424,174 @@ impl Tunnel {
     /// Propagates the socket error.
     pub fn try_clone_socket(&self) -> io::Result<UdpSocket> {
         self.socket.try_clone()
+    }
+
+    /// Split into a sender and a receiver that share no state.
+    ///
+    /// This is what lets the two packet pumps — OS→tunnel and tunnel→OS — run on separate
+    /// threads without a lock between them. A mutex here would put every packet in one
+    /// direction behind a blocking receive in the other.
+    ///
+    /// # Errors
+    /// Propagates the socket-duplication error.
+    pub fn into_halves(self) -> io::Result<(TunnelTx, TunnelRx)> {
+        let rx_socket = self.socket.try_clone()?;
+        let (tx, rx) = self.session.split();
+        Ok((
+            TunnelTx {
+                socket: self.socket,
+                tx,
+                scratch: vec![0u8; MAX_PACKET_LEN],
+                last_sent: self.last_sent,
+                keepalive: self.params.keepalive,
+            },
+            TunnelRx { socket: rx_socket, rx },
+        ))
+    }
+}
+
+/// What arrived on the tunnel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Inbound {
+    /// An inner IP packet, occupying the first `usize` bytes of the caller's buffer.
+    Data(usize),
+    /// A control message (`aegis_control`).
+    Control(Vec<u8>),
+    /// Handled internally, or discarded. Not an error.
+    Nothing,
+}
+
+/// The sending half of a split tunnel.
+#[derive(Debug)]
+pub struct TunnelTx {
+    socket: UdpSocket,
+    tx: aegis_crypto::transport::TxHalf,
+    scratch: Vec<u8>,
+    last_sent: Instant,
+    keepalive: Duration,
+}
+
+impl TunnelTx {
+    /// Seal and send one inner IP packet.
+    ///
+    /// # Errors
+    /// [`TunnelError::Crypto`] or [`TunnelError::Io`].
+    pub fn send_inner(&mut self, pkt: &[u8]) -> Result<(), TunnelError> {
+        let n = self.tx.seal(PacketType::Data, pkt, &mut self.scratch)?;
+        self.socket.send(&self.scratch[..n])?;
+        self.last_sent = Instant::now();
+        Ok(())
+    }
+
+    /// Send a keepalive now.
+    ///
+    /// # Errors
+    /// [`TunnelError::Crypto`] or [`TunnelError::Io`].
+    pub fn send_keepalive(&mut self) -> Result<(), TunnelError> {
+        let n = self.tx.seal(PacketType::Keepalive, &[], &mut self.scratch)?;
+        self.socket.send(&self.scratch[..n])?;
+        self.last_sent = Instant::now();
+        Ok(())
+    }
+
+    /// Send a control message.
+    ///
+    /// Control travels inside the same authenticated session as the user's traffic, which is
+    /// what keeps port forwarding from needing a second networking system
+    /// (`docs/07-port-forwarding.md` §21).
+    ///
+    /// # Errors
+    /// [`TunnelError::Crypto`] or [`TunnelError::Io`].
+    pub fn send_control(&mut self, message: &[u8]) -> Result<(), TunnelError> {
+        let n = self.tx.seal(PacketType::Control, message, &mut self.scratch)?;
+        self.socket.send(&self.scratch[..n])?;
+        self.last_sent = Instant::now();
+        Ok(())
+    }
+
+    /// Send a keepalive only if the interval has elapsed.
+    ///
+    /// # Errors
+    /// [`TunnelError::Crypto`] or [`TunnelError::Io`].
+    pub fn keepalive_if_due(&mut self, now: Instant) -> Result<bool, TunnelError> {
+        if now.duration_since(self.last_sent) < self.keepalive {
+            return Ok(false);
+        }
+        self.send_keepalive()?;
+        Ok(true)
+    }
+
+    /// Best-effort teardown notice so the node frees the session at once.
+    pub fn disconnect(&mut self) {
+        if let Ok(n) = self.tx.seal(PacketType::Disconnect, &[], &mut self.scratch) {
+            let _ = self.socket.send(&self.scratch[..n]);
+        }
+    }
+
+    /// Packets and bytes sent.
+    #[must_use]
+    pub fn counters(&self) -> (u64, u64) {
+        self.tx.counters()
+    }
+}
+
+/// The receiving half of a split tunnel.
+#[derive(Debug)]
+pub struct TunnelRx {
+    socket: UdpSocket,
+    rx: aegis_crypto::transport::RxHalf,
+}
+
+impl TunnelRx {
+    /// Set how long [`TunnelRx::recv_inner`] blocks.
+    ///
+    /// # Errors
+    /// Propagates the socket error.
+    pub fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()> {
+        self.socket.set_read_timeout(t)
+    }
+
+    /// Receive and classify one packet.
+    ///
+    /// [`Inbound::Nothing`] covers everything handled internally or discarded — a keepalive, a
+    /// forgery, a replay. On a hostile network those are routine, so the caller loops rather
+    /// than treating them as failures.
+    ///
+    /// # Errors
+    /// [`TunnelError::Io`], including a read timeout.
+    pub fn recv(&mut self, buf: &mut [u8]) -> Result<Inbound, TunnelError> {
+        let mut wire = [0u8; MAX_PACKET_LEN];
+        let n = self.socket.recv(&mut wire)?;
+
+        let Ok((header, plaintext)) = self.rx.open(&mut wire[..n]) else {
+            return Ok(Inbound::Nothing);
+        };
+        match header.ptype {
+            PacketType::Data if plaintext.len() <= buf.len() => {
+                buf[..plaintext.len()].copy_from_slice(plaintext);
+                Ok(Inbound::Data(plaintext.len()))
+            }
+            // Control messages are rare and small, so owning one costs nothing and keeps the
+            // borrow of the receive buffer from leaking into the caller.
+            PacketType::Control => Ok(Inbound::Control(plaintext.to_vec())),
+            _ => Ok(Inbound::Nothing),
+        }
+    }
+
+    /// Receive one inner IP packet, ignoring anything else.
+    ///
+    /// # Errors
+    /// [`TunnelError::Io`], including a read timeout.
+    pub fn recv_inner(&mut self, buf: &mut [u8]) -> Result<Option<usize>, TunnelError> {
+        match self.recv(buf)? {
+            Inbound::Data(n) => Ok(Some(n)),
+            Inbound::Control(_) | Inbound::Nothing => Ok(None),
+        }
+    }
+
+    /// Packets received, bytes received, and packets refused.
+    #[must_use]
+    pub fn counters(&self) -> (u64, u64, u64) {
+        self.rx.counters()
     }
 }

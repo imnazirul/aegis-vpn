@@ -73,6 +73,24 @@ copy. Also plan for abuse operationally: forwarded ports will be used to host th
 generate complaints, and you need a workflow to block a rule within minutes without deleting
 the user's configuration. `07-port-forwarding.md` §19 lists the rest.
 
+## 8a. A relayed forwarded port hides the caller from your application
+
+The client can deliver a forwarded port two ways, and they are not interchangeable.
+
+**Direct** writes the packet to the adapter and lets Windows deliver it. Your application sees
+the real Internet address of whoever connected — which is what you want for anything that logs,
+rate limits or bans by source. It only works if your application will listen on the tunnel
+address (or `0.0.0.0`) on exactly the forwarded port number.
+
+**Relay** has the service accept the connection and pass it on. That reaches an application
+bound to `127.0.0.1`, a different local port, or another machine on your LAN — none of which
+direct can do — but your application then sees every connection coming from the tunnel address.
+
+There is no third option that does both. Preserving the caller's address means not terminating
+the connection; not terminating the connection means being unable to reach loopback, because
+Windows discards loopback-destined packets that arrive on a real interface. Pick per forward,
+and know which one you picked.
+
 ## 9. Pool capacity limits port portability
 
 Global port uniqueness across the fleet is what makes a port keep working when the user changes

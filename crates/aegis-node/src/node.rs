@@ -17,7 +17,9 @@ use aegis_proto::inner::InnerPacket;
 use aegis_proto::version::{negotiate, FeatureBits, ProtoVersion};
 use aegis_proto::{ClientHello, Flags, Header, PacketType, ServerHello, HEADER_LEN};
 
+use crate::nat::NatRule;
 use crate::pool::{Ipv4Pool, PoolError};
+use crate::portfwd::{ForwardPolicy, ForwardRegistry};
 use crate::session::{Session, SessionState, SessionTable};
 
 /// Why a datagram was discarded. Every variant is a metric the node exports.
@@ -88,6 +90,16 @@ pub struct NodeConfig {
     pub session_grace: Duration,
     /// Hard cap on concurrent sessions.
     pub max_sessions: usize,
+    /// What port forwarding this node offers.
+    pub forwarding: ForwardPolicy,
+    /// The public address forwarded ports are published on, for display in the client.
+    pub public_ip: Option<String>,
+    /// Whether the node can actually carry forwarded traffic yet.
+    ///
+    /// Reserving a port is useful on its own — it is yours, and nobody else can take it — but
+    /// a client must not tell the user a port is open when the datapath to carry it does not
+    /// exist. This flag is what keeps that honest.
+    pub forwarding_traffic_ready: bool,
 }
 
 impl Default for NodeConfig {
@@ -104,6 +116,9 @@ impl Default for NodeConfig {
             idle_after: Duration::from_secs(25),
             session_grace: Duration::from_secs(180),
             max_sessions: 4096,
+            forwarding: ForwardPolicy::default(),
+            public_ip: None,
+            forwarding_traffic_ready: false,
         }
     }
 }
@@ -144,6 +159,7 @@ pub struct Node {
     has_aes_hw: bool,
     sessions: SessionTable,
     pool: Ipv4Pool,
+    forwards: ForwardRegistry,
     stats: NodeStats,
 }
 
@@ -155,6 +171,11 @@ impl Node {
     pub fn new(cfg: NodeConfig, keys: StaticKeypair) -> Result<Self, CryptoError> {
         let mac1_key = mac1_key(&keys.public);
         let pool = Ipv4Pool::new(cfg.pool_first, cfg.pool_last, cfg.address_quarantine);
+        let forwards = ForwardRegistry::new(
+            cfg.forwarding.clone(),
+            cfg.public_ip.clone(),
+            cfg.forwarding_traffic_ready,
+        );
         Ok(Self {
             cfg,
             keys,
@@ -162,6 +183,7 @@ impl Node {
             has_aes_hw: cpu_has_aes_hardware(),
             sessions: SessionTable::new(aegis_crypto::random_u32()?),
             pool,
+            forwards,
             stats: NodeStats::default(),
         })
     }
@@ -176,6 +198,12 @@ impl Node {
     #[must_use]
     pub const fn stats(&self) -> NodeStats {
         self.stats
+    }
+
+    /// How many forwarded ports are reserved across all devices.
+    #[must_use]
+    pub fn forward_count(&self) -> usize {
+        self.forwards.len()
     }
 
     /// Live session count.
@@ -227,7 +255,7 @@ impl Node {
         out: &mut Vec<u8>,
         now: Instant,
     ) -> Outcome {
-        let Self { cfg, keys, mac1_key, has_aes_hw, sessions, pool, stats } = self;
+        let Self { cfg, keys, mac1_key, has_aes_hw, sessions, pool, stats, .. } = self;
 
         // ── the cheap pre-filter, before any asymmetric work ─────────────────────────────
         if datagram.len() < HEADER_LEN + MAC_LEN {
@@ -348,7 +376,7 @@ impl Node {
         out: &mut Vec<u8>,
         now: Instant,
     ) -> Outcome {
-        let Self { sessions, pool, stats, .. } = self;
+        let Self { sessions, pool, forwards, stats, .. } = self;
 
         let Some(session) = sessions.get_mut(header.session_id) else {
             stats.dropped_unknown_session += 1;
@@ -401,8 +429,28 @@ impl Node {
                 pool.release(&device, now);
                 Outcome::Handled
             }
-            // Keepalives, control messages and rekey are accepted and counted; the control
-            // channel itself is Phase 7 (docs/07-port-forwarding.md §11).
+            PacketType::Control => {
+                use aegis_control::ControlMessage;
+                let Some(reply) = handle_control(forwards, &session.device, plaintext, now) else {
+                    return Outcome::Handled;
+                };
+                let Ok(bytes) = aegis_control::encode(&ControlMessage::Response(reply)) else {
+                    stats.dropped_malformed += 1;
+                    return Outcome::Handled;
+                };
+                out.resize(TransportSession::wire_len(bytes.len()), 0);
+                match session.transport.seal(PacketType::Control, &bytes, out) {
+                    Ok(n) => {
+                        out.truncate(n);
+                        Outcome::Reply
+                    }
+                    Err(_) => {
+                        out.clear();
+                        Outcome::Handled
+                    }
+                }
+            }
+            // Keepalives and rekey are accepted and counted.
             _ => Outcome::Handled,
         }
     }
@@ -432,6 +480,49 @@ impl Node {
         Some(session.path)
     }
 
+    /// The forwarding registry, for the node binary's status output.
+    #[must_use]
+    pub fn forwards(&self) -> &ForwardRegistry {
+        &self.forwards
+    }
+
+    /// Every NAT rule the kernel should hold right now.
+    ///
+    /// This is where the two halves of a forwarded port meet: the registry says the port is
+    /// reserved and switched on, and the session table says where its owner currently is. A
+    /// forward whose owner is offline — or whose session has not yet proved it can receive —
+    /// yields nothing, so the port is *closed* rather than pointed at whatever device holds
+    /// that tunnel address next. Getting that wrong would deliver one user's inbound traffic
+    /// to another, which is the single worst thing port forwarding can do.
+    ///
+    /// A set rather than a list: the reconciler works by difference, and duplicate rules for
+    /// one `(protocol, port)` cannot exist because the registry guarantees one owner.
+    #[must_use]
+    pub fn desired_nat(&self) -> std::collections::BTreeSet<NatRule> {
+        self.forwards
+            .active_v4_rules()
+            .into_iter()
+            .filter_map(|(device, proto, public_port)| {
+                let session = self.sessions.get_by_device(&device)?;
+                // Pending sessions have not yet sent an authenticated packet from their
+                // current address, and the node sends nothing unsolicited to an address that
+                // has not proved it can receive.
+                if !session.is_confirmed() {
+                    return None;
+                }
+                Some(NatRule { proto, public_port, client_v4: session.assigned_v4 })
+            })
+            .collect()
+    }
+
+    /// Tell clients whether forwarded traffic can actually flow.
+    ///
+    /// Driven by the NAT reconciler's health. A reserved port is worth having on its own, but
+    /// a client must never show it as open while the datapath that would carry it is broken.
+    pub fn set_forwarding_ready(&mut self, ready: bool) {
+        self.forwards.set_traffic_ready(ready);
+    }
+
     /// Expire quiet sessions and return their addresses to quarantine.
     ///
     /// Returns the number of sessions dropped.
@@ -441,6 +532,51 @@ impl Node {
             self.pool.release(&s.device, now);
         }
         self.pool.sweep(now);
+        self.forwards.sweep(now);
         expired.len()
     }
+}
+
+/// Act on one control message from an authenticated device.
+///
+/// The device key is the identity: every operation is scoped to the device that sent it, so a
+/// request naming another device's forward is answered `NotFound` rather than refused, and
+/// cannot be used to discover that the forward exists (`aegis_control` module docs).
+fn handle_control(
+    forwards: &mut ForwardRegistry,
+    device: &crate::pool::DeviceId,
+    plaintext: &[u8],
+    now: Instant,
+) -> Option<aegis_control::Response> {
+    use aegis_control::{ControlMessage, Request, Response};
+
+    // Authenticated bytes are still not trusted bytes: a malformed message is dropped, not
+    // answered, so a peer cannot use the error path as an oracle.
+    let ControlMessage::Request(request) = aegis_control::decode(plaintext).ok()? else {
+        return None;
+    };
+
+    let (request_id, error) = match request {
+        Request::CreateForward { request_id, public_port, protocol, ip_layer } => (
+            request_id,
+            forwards.create(*device, public_port, protocol, ip_layer, now).err(),
+        ),
+        Request::DeleteForward { request_id, id } => {
+            (request_id, forwards.delete(device, id, now).err())
+        }
+        Request::SetForwardEnabled { request_id, id, enabled } => {
+            (request_id, forwards.set_enabled(device, id, enabled).err())
+        }
+        Request::ListForwards { request_id } => (request_id, None),
+        // `Request` is `#[non_exhaustive]`: a newer client may send something this node does
+        // not implement. Dropping it silently is right — answering would mean guessing.
+        _ => return None,
+    };
+
+    Some(Response::Ack {
+        request_id,
+        error,
+        generation: forwards.generation(),
+        forwards: forwards.list(device),
+    })
 }

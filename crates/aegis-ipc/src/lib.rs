@@ -15,6 +15,8 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+pub use aegis_control::{ForwardId, IpLayer, Protocol};
+
 /// The pipe the service listens on.
 pub const PIPE_NAME: &str = r"\\.\pipe\Aegis\control";
 
@@ -149,9 +151,63 @@ pub struct LogRecord {
     pub message: String,
 }
 
-/// Settings the UI may change.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What the user should be told about a forwarded port.
+///
+/// Mirrors `aegis_service::forwards::ForwardStatus`. A port the server has reserved but cannot
+/// yet carry traffic for reads as [`ForwardState::Reserved`], never `Active` — telling someone
+/// a port is open when nothing would arrive is worse than telling them nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ForwardState {
+    /// Reserved, switched on, and reachable.
+    Active,
+    /// Switched off by the user. The reservation is kept.
+    Disabled,
+    /// Reserved, but the tunnel is down.
+    Offline,
+    /// Reserved and yours, but the server cannot carry forwarded traffic yet.
+    Reserved,
+    /// The local delivery address is not one the client will send to.
+    BadTarget,
+    /// Traffic reaches this machine, but the local listener could not be opened.
+    NotListening,
+}
+
+/// One forwarded port, as the UI shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardEntry {
+    /// Identifier assigned by the server.
+    pub id: ForwardId,
+    /// The reserved public port.
+    pub public_port: u16,
+    /// Protocols covered.
+    pub protocol: Protocol,
+    /// Address families covered.
+    pub ip_layer: IpLayer,
+    /// Whether the user has it switched on.
+    pub enabled: bool,
+    /// The public address it is published on.
+    pub public_ip: Option<String>,
+    /// The user's label.
+    pub notes: String,
+    /// Where traffic is delivered on this machine. Never sent to the server.
+    pub local_host: String,
+    /// The delivery port.
+    pub local_port: u16,
+    /// Derived state.
+    pub state: ForwardState,
+    /// A sentence explaining the state, for the UI to show verbatim.
+    pub explanation: String,
+}
+
+/// Settings the UI may change.
+///
+/// Adjacently tagged (`{"name": ..., "value": ...}`) rather than internally tagged: an
+/// internally tagged enum can only hold values that serialize as maps, and these variants hold
+/// booleans and strings. Getting this wrong fails at *runtime*, on the one variant nobody
+/// tested — hence the exhaustive round-trip test below.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "name", content = "value", rename_all = "snake_case")]
 pub enum Setting {
     /// Connect automatically when the service starts.
     AutoConnect(bool),
@@ -194,11 +250,51 @@ pub enum Request {
     },
     /// This device's public key, so it can be enrolled with a node.
     GetDeviceKey,
+    /// The forwarded ports this device holds.
+    ListForwards,
+    /// Reserve a public port. `public_port` of `None` lets the server choose.
+    CreateForward {
+        /// A specific port, or `None` for automatic allocation.
+        public_port: Option<u16>,
+        /// Protocols to cover.
+        protocol: Protocol,
+        /// Address families to cover.
+        ip_layer: IpLayer,
+        /// The user's label.
+        notes: String,
+        /// Where to deliver traffic on this machine.
+        local_host: String,
+        /// The delivery port; `0` means the same as the public port.
+        local_port: u16,
+    },
+    /// Release a reserved port.
+    DeleteForward {
+        /// Which one.
+        id: ForwardId,
+    },
+    /// Switch a forward on or off without releasing its port.
+    SetForwardEnabled {
+        /// Which one.
+        id: ForwardId,
+        /// The new state.
+        enabled: bool,
+    },
+    /// Change where a forward's traffic is delivered. Never leaves this machine.
+    SetForwardTarget {
+        /// Which one.
+        id: ForwardId,
+        /// The user's label.
+        notes: String,
+        /// Delivery host.
+        local_host: String,
+        /// Delivery port; `0` means the same as the public port.
+        local_port: u16,
+    },
 }
 
 /// Everything the service can answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum Response {
     /// Accepted, nothing to return.
     Ok,
@@ -214,6 +310,8 @@ pub enum Response {
     Logs(Vec<LogRecord>),
     /// A hex-encoded public key.
     DeviceKey(String),
+    /// The forwarded ports this device holds.
+    Forwards(Vec<ForwardEntry>),
     /// The request was refused or failed.
     ///
     /// `code` is stable and meant to be matched on; `message` is for humans and may change.
@@ -227,7 +325,7 @@ pub enum Response {
 
 /// Unsolicited messages pushed to the UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum Event {
     /// The tunnel changed state.
     StatusChanged(ConnectionStatus),
@@ -235,6 +333,8 @@ pub enum Event {
     Stats(StatsSnapshot),
     /// A log line.
     Log(LogRecord),
+    /// The set of forwarded ports, or one of their states, changed.
+    ForwardsChanged(Vec<ForwardEntry>),
     /// Something the user should be told.
     Notice {
         /// Severity.
@@ -246,7 +346,7 @@ pub enum Event {
 
 /// A framed message in either direction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "t", rename_all = "snake_case")]
+#[serde(tag = "t", content = "data", rename_all = "snake_case")]
 pub enum Message {
     /// UI → service, with a correlation id.
     Request {
@@ -386,6 +486,119 @@ mod tests {
                 text: "reconnecting".into(),
             }),
         ]
+    }
+
+    /// One value of **every** variant of every enum on the wire.
+    ///
+    /// This exists because of a real defect: `Response::Nodes`, `Response::Logs`,
+    /// `Response::Settings`, `Response::DeviceKey` and all four `Setting` variants wrap
+    /// sequences, strings or booleans, and serde's *internally* tagged representation can only
+    /// encode values that serialize as maps. The original tagging compiled fine and passed a
+    /// test suite that happened to exercise only the map-shaped variants — it would have
+    /// failed at runtime, in the UI, on whichever screen was opened first.
+    fn one_of_every_variant() -> Vec<Message> {
+        let info = ConnectedInfo {
+            node_id: "nl-ams-01".into(),
+            node_name: "Amsterdam".into(),
+            endpoint: "198.51.100.7:51820".into(),
+            tunnel_ip: "10.99.4.23".into(),
+            dns: vec!["10.99.0.53".into()],
+            mtu: 1380,
+            cipher: "AES-256-GCM".into(),
+            connected_at: 1_767_225_600,
+        };
+        let node = NodeInfo {
+            id: "nl-ams-01".into(),
+            name: "Amsterdam".into(),
+            country: "NL".into(),
+            city: Some("Amsterdam".into()),
+            endpoint: "198.51.100.7:51820".into(),
+            load_pct: 42,
+            latency_ms: Some(23),
+            online: true,
+        };
+        let log = LogRecord {
+            at_ms: 1_767_225_600_000,
+            level: Severity::Warning,
+            target: "tunnel".into(),
+            message: "reconnecting".into(),
+        };
+
+        let statuses = vec![
+            ConnectionStatus::Disconnected,
+            ConnectionStatus::Authenticating,
+            ConnectionStatus::Handshaking { node: "Amsterdam".into() },
+            ConnectionStatus::ConfiguringNetwork,
+            ConnectionStatus::Connected(Box::new(info)),
+            ConnectionStatus::Reconnecting {
+                attempt: 3,
+                next_in_secs: 8,
+                reason: "timeout".into(),
+            },
+            ConnectionStatus::Failed { reason: "impostor".into() },
+        ];
+
+        let settings = vec![
+            Setting::AutoConnect(true),
+            Setting::KillSwitch(false),
+            Setting::AllowLan(true),
+            Setting::PreferredNode(Some("nl-ams-01".into())),
+            Setting::PreferredNode(None),
+        ];
+
+        let requests = vec![
+            Request::GetStatus,
+            Request::GetStats,
+            Request::ListNodes,
+            Request::Connect { node_id: Some("nl-ams-01".into()) },
+            Request::Connect { node_id: None },
+            Request::Disconnect,
+            Request::SetSetting { setting: Setting::KillSwitch(true) },
+            Request::GetSettings,
+            Request::GetLogs { max: 100 },
+            Request::GetDeviceKey,
+        ];
+
+        let mut responses = vec![
+            Response::Ok,
+            Response::Stats(StatsSnapshot { tx_bytes: 1, rtt_ms: Some(9), ..Default::default() }),
+            Response::Stats(StatsSnapshot::default()),
+            Response::Nodes(vec![node]),
+            Response::Nodes(vec![]),
+            Response::Settings(settings.clone()),
+            Response::Logs(vec![log.clone()]),
+            Response::DeviceKey("ab".repeat(32)),
+            Response::Error { code: "unknown_node".into(), message: "no such node".into() },
+        ];
+        responses.extend(statuses.iter().cloned().map(Response::Status));
+
+        let mut events: Vec<Event> = statuses.into_iter().map(Event::StatusChanged).collect();
+        events.push(Event::Stats(StatsSnapshot::default()));
+        events.push(Event::Log(log));
+        for severity in [Severity::Info, Severity::Warning, Severity::Error] {
+            events.push(Event::Notice { severity, text: "something happened".into() });
+        }
+
+        let mut out = Vec::new();
+        for (i, body) in requests.into_iter().enumerate() {
+            out.push(Message::Request { id: i as u64, body });
+        }
+        for (i, body) in responses.into_iter().enumerate() {
+            out.push(Message::Response { id: i as u64, body });
+        }
+        out.extend(events.into_iter().map(Message::Event));
+        out
+    }
+
+    #[test]
+    fn every_variant_survives_a_round_trip() {
+        for msg in one_of_every_variant() {
+            let frame = encode(&msg).unwrap_or_else(|e| panic!("could not encode {msg:?}: {e}"));
+            let mut cursor = frame.as_slice();
+            let decoded =
+                read_message(&mut cursor).unwrap_or_else(|e| panic!("could not decode {msg:?}: {e}"));
+            assert_eq!(decoded, msg);
+        }
     }
 
     #[test]

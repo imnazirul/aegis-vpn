@@ -1,0 +1,101 @@
+#!/usr/sbin/nft -f
+#
+# Aegis edge node firewall, NAT and port forwarding.
+#
+# Loaded by `systemctl start aegis-nft` (which runs this file) or directly with
+#   sudo nft -f /etc/aegis/aegis-node.nft
+#
+# Deliberately NO `input` chain. On a cloud host the provider's firewall already controls what
+# reaches the box, and adding a local input policy here is the fastest way to lock yourself out
+# of SSH. This file governs *forwarded* traffic only.
+#
+# See docs/04-vpn-server.md §4 for the full production ruleset and docs/07-port-forwarding.md
+# §9 for how the two maps below are driven.
+
+table inet aegis
+delete table inet aegis
+
+table inet aegis {
+    # The tunnel address pool. Anything claiming to come from outside it is spoofed.
+    set client_ips {
+        type ipv4_addr
+        flags interval
+        elements = { 10.99.0.0/16 }
+    }
+
+    # ── forwarded ports ──────────────────────────────────────────────────────────────────
+    #
+    # Public port -> the tunnel address of the device that reserved it. Written *only* by
+    # aegis-node, which owns the reservation registry; the elements are deliberately absent
+    # here so that reloading this file can never resurrect a forward whose owner has gone.
+    #
+    # Empty is the correct state at boot: aegis-node repopulates both maps within a couple of
+    # seconds of a client connecting, and rewrites them wholesale every minute so that a reload
+    # of this file cannot leave forwarding quietly broken.
+    map fwd4_tcp {
+        type inet_service : ipv4_addr
+    }
+
+    map fwd4_udp {
+        type inet_service : ipv4_addr
+    }
+
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+
+        # Traffic that came *out of* the tunnel is never redirected back into it. Without this,
+        # one client could reach another client's forwarded port by aiming at the node's own
+        # public address, defeating the isolation rule in the forward chain.
+        iifname "aegis0" return
+
+        # The port is the key; the destination address is rewritten and the port is kept. A
+        # port that is not in the map does not match, so the packet carries on untouched — this
+        # chain is inert for every port nobody has reserved.
+        meta l4proto tcp counter dnat ip to tcp dport map @fwd4_tcp
+        meta l4proto udp counter dnat ip to udp dport map @fwd4_udp
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+
+        # Traffic that has nothing to do with the tunnel is none of our business. Every base
+        # chain at this hook sees every forwarded packet, so without this line our `policy
+        # drop` would silently break every other forwarding user on the host — Docker
+        # containers being the obvious one. Letting it past here leaves the decision to
+        # whichever chain owns that traffic (ufw, Docker), exactly as before we existed.
+        iifname != "aegis0" oifname != "aegis0" accept
+
+        # Anti-spoofing: a client may only send from an address the node leased it. The node
+        # enforces this per session as well; this is the kernel-level backstop.
+        iifname "aegis0" ip saddr != @client_ips drop
+
+        # Client isolation. Without this, every client can reach every other client's tunnel
+        # address — including their forwarded ports. It comes *before* the port-forwarding
+        # rule below on purpose: a forwarded port is open to the Internet, not to the people
+        # sharing this node.
+        iifname "aegis0" oifname "aegis0" drop
+
+        # Inbound to a forwarded port. `ct status dnat` is true only for connections the
+        # prerouting chain above actually redirected, so this opens exactly the ports in the
+        # maps and nothing else — no rule to add or remove per forward, and no window where a
+        # stale filter rule outlives its map entry.
+        oifname "aegis0" ct status dnat ct state new,established,related counter accept
+
+        # Client to the Internet, and the replies back.
+        iifname "aegis0" ct state new,established,related accept
+        oifname "aegis0" ct state established,related accept
+    }
+
+    chain postrouting {
+        type nat hook postrouting priority srcnat;
+
+        # Masquerade tunnel traffic behind the node's own address. `oifname != "aegis0"` avoids
+        # hardcoding the primary NIC, which is ens5 on some cloud instance types and enX0 on
+        # others.
+        #
+        # Replies on a forwarded connection are not masqueraded here: conntrack already holds
+        # the reverse of the prerouting DNAT and applies it, so the Internet peer sees the
+        # answer coming from the address and port it originally connected to.
+        ip saddr 10.99.0.0/16 oifname != "aegis0" masquerade
+    }
+}
