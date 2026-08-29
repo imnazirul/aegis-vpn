@@ -10,6 +10,7 @@
 //! or DNS permanently altered. That design is platform-independent, and so is the code.
 
 pub mod journal;
+pub mod spec;
 
 #[cfg(windows)]
 pub mod dns;

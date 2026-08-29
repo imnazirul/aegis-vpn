@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::routes::{self, RouteSpec};
+use super::spec::RouteSpec;
 
 /// One reversible change to the machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +218,8 @@ impl Journal {
 
 #[cfg(windows)]
 fn do_apply(mutation: SysMutation) -> io::Result<SysMutation> {
+    use super::routes;
+
     match &mutation {
         SysMutation::Route { .. } => {
             routes::add_route(mutation.as_route().expect("route variant"))?;
@@ -249,6 +251,8 @@ fn do_apply(mutation: SysMutation) -> io::Result<SysMutation> {
 
 #[cfg(windows)]
 fn do_undo(mutation: &SysMutation) -> io::Result<()> {
+    use super::routes;
+
     match mutation {
         SysMutation::Route { .. } => {
             routes::delete_route(mutation.as_route().expect("route variant"))

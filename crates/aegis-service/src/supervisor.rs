@@ -34,7 +34,7 @@ use crate::config::{decode_hex, encode_hex, Config, NodeEntry, Settings};
 use crate::forwards::{ForwardStore, ForwardView, LocalTarget};
 use crate::relay::{RelayHealth, RelayManager};
 use crate::dataplane::DataPlaneDevice;
-use crate::netcfg::journal::{Journal, SysMutation};
+use crate::netcfg::journal::Journal;
 use crate::tunnel::{Inbound, Tunnel, TunnelConfig, TunnelError, TunnelTx};
 
 /// Builds the virtual adapter once the node has told us what address to configure.
@@ -630,7 +630,9 @@ fn apply_network(
     entry: &NodeEntry,
     shared: &Arc<Shared>,
 ) -> io::Result<()> {
-    use crate::netcfg::routes::{self, RouteSpec};
+    use crate::netcfg::journal::SysMutation;
+    use crate::netcfg::routes;
+    use crate::netcfg::spec::RouteSpec;
 
     const METRIC: u32 = 5;
 
