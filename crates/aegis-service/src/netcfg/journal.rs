@@ -86,7 +86,13 @@ impl SysMutation {
         }
     }
 
-    fn as_route(&self) -> Option<RouteSpec> {
+    /// This mutation as a route, or `None` if it is not one.
+    ///
+    /// The inverse of [`SysMutation::route`], and public for the same reason that is: a
+    /// platform's `netcfg` has to turn a recorded mutation back into something it can install
+    /// or withdraw, and it is the only thing that can.
+    #[must_use]
+    pub fn as_route(&self) -> Option<RouteSpec> {
         match *self {
             Self::Route { luid, destination, prefix_len, next_hop, metric } => {
                 Some(RouteSpec { luid, destination, prefix_len, next_hop, metric })

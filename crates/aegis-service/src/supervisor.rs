@@ -704,6 +704,11 @@ fn apply_network(
 }
 
 /// The node's IPv4 address, which the host route needs.
+///
+/// Gated because only `apply_network` calls it, and only Windows has one so far. The gate
+/// widens when macOS gets its own — the host route that keeps the tunnel's own packets off the
+/// tunnel is needed on every platform, so this is "not used yet", not "not needed".
+#[cfg(windows)]
 fn resolve_node_ipv4(entry: &NodeEntry) -> io::Result<std::net::Ipv4Addr> {
     entry
         .endpoint
