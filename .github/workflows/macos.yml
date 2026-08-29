@@ -1,0 +1,97 @@
+name: macOS
+
+# Builds the macOS client and packages it as a .dmg.
+#
+# This workflow exists for two reasons, and the second matters more right now:
+#
+#  1. It produces the .dmg. Nobody on this project has a Mac, and GitHub's macOS runners are
+#     the only machine that can link one.
+#  2. It is the macOS *compiler*. `crates/aegis-service/src/dataplane/utun.rs` and everything
+#     that follows it are written against Apple's headers on a Windows machine; `cargo check
+#     --target aarch64-apple-darwin` from Windows cannot get past `ring`'s build script, which
+#     needs a C cross-compiler. This is where that code is first genuinely compiled and its
+#     unit tests — the struct-layout assertions in particular — first genuinely run.
+#
+# Apple Silicon only for now. Every Mac sold since late 2020 is arm64, and adding
+# x86_64/universal doubles the build for machines that are on their way out. It is one extra
+# target when it is wanted.
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # A failing build is worth more than a fast one here: this is the only place the macOS code
+  # is checked at all.
+  RUSTFLAGS: -D warnings
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            src-tauri
+
+      # ── the parts that are meant to work on macOS today ──────────────────────────────────
+      #
+      # The protocol, crypto, tunnel, port-forwarding registry and local relay are all
+      # platform-independent, and this is the first time they run anywhere but Windows. If the
+      # relay's socket handling has a Windows assumption baked into it, this is where it shows.
+      - name: Test the portable core
+        run: cargo test --workspace --target aarch64-apple-darwin
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --target aarch64-apple-darwin
+
+      - name: Build the privileged service
+        run: cargo build --release -p aegis-service --bin aegis-service --target aarch64-apple-darwin
+
+      - name: Build the frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build the app and package the dmg
+        run: npx tauri build --target aarch64-apple-darwin
+        env:
+          # Unsigned. Signing needs a Developer ID certificate from the Apple Developer
+          # Program, and notarisation needs an app-specific password; both are secrets this
+          # repository does not have. Until it does, macOS will refuse the app on first launch
+          # and the user has to right-click → Open and approve it in System Settings.
+          #
+          # To sign: add APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY,
+          # APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID as repository secrets, and Tauri picks
+          # them up here with no change to this file.
+          APPLE_SIGNING_IDENTITY: ""
+
+      - name: Collect what was built
+        uses: actions/upload-artifact@v4
+        with:
+          name: aegis-macos-arm64
+          if-no-files-found: error
+          path: |
+            src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+            target/aarch64-apple-darwin/release/aegis-service

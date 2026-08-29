@@ -76,6 +76,7 @@ dependencies = [
  "aegis-node",
  "aegis-pipe",
  "aegis-proto",
+ "libc",
  "serde",
  "serde_json",
  "windows-sys 0.59.0",

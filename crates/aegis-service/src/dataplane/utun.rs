@@ -34,6 +34,9 @@ const UTUN_CONTROL_NAME: &[u8] = b"com.apple.net.utun_control\0";
 
 /// `PF_SYSTEM` / `AF_SYSTEM`.
 const PF_SYSTEM: libc::c_int = 32;
+/// The same value in the width `sockaddr_ctl::sc_family` wants.
+const AF_SYSTEM_U8: u8 = 32;
+const _: () = assert!(PF_SYSTEM == AF_SYSTEM_U8 as libc::c_int);
 /// `SYSPROTO_CONTROL`.
 const SYSPROTO_CONTROL: libc::c_int = 2;
 /// `AF_SYS_CONTROL`, the `ss_sysaddr` of a `sockaddr_ctl`.
@@ -129,7 +132,7 @@ impl UtunDevice {
         let addr = SockaddrCtl {
             #[allow(clippy::cast_possible_truncation)] // 32 bytes, checked by the repr
             sc_len: std::mem::size_of::<SockaddrCtl>() as u8,
-            sc_family: PF_SYSTEM as u8,
+            sc_family: AF_SYSTEM_U8,
             ss_sysaddr: AF_SYS_CONTROL,
             sc_id: info.ctl_id,
             // The kernel numbers units from 1; 0 means "any free one".
@@ -211,8 +214,14 @@ impl UtunDevice {
 /// This is the one way utun is more awkward than Linux's `IFF_NO_PI` or Wintun, both of which
 /// hand over a bare IP packet. `readv`/`writev` keep it from costing a copy: the prefix lands
 /// in its own four bytes and the packet lands directly in the caller's buffer.
-const AF_INET_BE: [u8; 4] = [0, 0, 0, libc::AF_INET as u8];
-const AF_INET6_BE: [u8; 4] = [0, 0, 0, libc::AF_INET6 as u8];
+const AF_INET_BE: [u8; 4] = [0, 0, 0, 2];
+const AF_INET6_BE: [u8; 4] = [0, 0, 0, 30];
+
+// Written out rather than cast from `libc` so the width is obvious, and checked against
+// `libc` at compile time so writing them out cannot drift. Sending the wrong family makes
+// the kernel discard the packet in silence, which is close to undiagnosable at runtime.
+const _: () = assert!(libc::AF_INET == AF_INET_BE[3] as libc::c_int);
+const _: () = assert!(libc::AF_INET6 == AF_INET6_BE[3] as libc::c_int);
 
 impl DataPlaneDevice for UtunDevice {
     fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
