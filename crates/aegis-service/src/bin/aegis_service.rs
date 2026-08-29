@@ -178,12 +178,33 @@ fn adapter_factory() -> DeviceFactory {
     })
 }
 
-#[cfg(not(windows))]
+/// Build the virtual interface on macOS.
+///
+/// Shorter than the Windows one because there is nothing to install: `utun` is in the kernel,
+/// so this is a socket and an MTU. The interface metric has no macOS equivalent — route
+/// preference there is a property of the route, not the interface, so it is set when the
+/// routes are.
+#[cfg(target_os = "macos")]
+fn adapter_factory() -> DeviceFactory {
+    use aegis_service::dataplane::utun::UtunDevice;
+    use aegis_service::dataplane::DataPlaneDevice;
+
+    Box::new(|params| {
+        // `None`: let the kernel pick the first free unit. Asking for a specific utunN fails
+        // outright when anything else on the machine already holds it, and other VPN clients
+        // commonly do.
+        let device = UtunDevice::create(None)?;
+        device.set_mtu(u32::from(params.mtu))?;
+        Ok(Box::new(device) as Box<dyn DataPlaneDevice>)
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn adapter_factory() -> DeviceFactory {
     Box::new(|_params| {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "the virtual adapter is Windows-only; pass --no-adapter",
+            "no virtual adapter is implemented for this platform; pass --no-adapter",
         ))
     })
 }

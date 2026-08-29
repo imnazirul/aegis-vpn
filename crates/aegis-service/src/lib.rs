@@ -17,6 +17,5 @@ pub mod ipc;
 pub mod supervisor;
 pub mod tunnel;
 
-#[cfg(windows)]
 pub mod netcfg;
 pub mod relay;

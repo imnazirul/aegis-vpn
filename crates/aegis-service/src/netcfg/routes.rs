@@ -19,6 +19,8 @@
 //! The host route to the node is what stops the tunnel's own packets being routed into the
 //! tunnel. It must be recomputed whenever the physical gateway changes — every Wi-Fi switch.
 
+#![allow(unsafe_code)] // FFI boundary. Every unsafe block carries a SAFETY note.
+
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 
