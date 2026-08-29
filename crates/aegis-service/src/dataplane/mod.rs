@@ -12,11 +12,14 @@
 //! | [`wintun::WintunDevice`] | Wintun L3 miniport, dynamically loaded | implemented (P1) |
 //! | `AegisTunDevice` | our own NDIS 6 miniport | pending the driver decision |
 //! | `VpnPlatformDevice` | `Windows.Networking.Vpn`, no driver | pending an MSIX build |
+//! | [`utun::UtunDevice`] | macOS `utun`, in-kernel | implemented, not yet compiled on a Mac |
 //! | `TunDevice` (Linux) | `/dev/net/tun` | for CI — lets the whole protocol stack be tested without Windows |
 
 use std::fmt;
 use std::io;
 
+#[cfg(target_os = "macos")]
+pub mod utun;
 #[cfg(windows)]
 pub mod wintun;
 
@@ -35,7 +38,12 @@ pub trait DataPlaneDevice: Send + Sync + fmt::Debug {
     /// Inject a packet into the Windows stack as though it had arrived on this interface.
     fn write_packet(&self, pkt: &[u8]) -> io::Result<()>;
 
-    /// The interface LUID, needed to program routes, DNS and WFP filter conditions.
+    /// The kernel's handle for this interface, used to program routes and DNS.
+    ///
+    /// On Windows this is the interface LUID, which is what every IP Helper call and every WFP
+    /// filter condition wants. On macOS there is no such thing and it carries the interface
+    /// index instead, which is what the routing socket wants. Both are opaque to callers other
+    /// than that platform's `netcfg`.
     fn luid(&self) -> u64;
 
     /// Set the interface MTU for both address families.
