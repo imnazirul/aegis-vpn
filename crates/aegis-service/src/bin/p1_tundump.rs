@@ -23,12 +23,23 @@
 
 #![allow(unsafe_code)] // console control handler only
 
+// Everything below is Windows-only, including the state: this prototype exists to prove the
+// Wintun adapter works, and there is no meaningful non-Windows version of that. Off Windows
+// the binary still builds — so `cargo build --workspace` is not a lie there — and says why it
+// cannot run.
+
+#[cfg(windows)]
 use std::io::{self, Write};
+#[cfg(windows)]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(windows)]
 use std::sync::Mutex;
+#[cfg(windows)]
 use std::time::Instant;
 
+#[cfg(windows)]
 use aegis_proto::inner::{make_icmp_echo_reply, proto, InnerPacket};
+#[cfg(windows)]
 use aegis_proto::MAX_INNER_LEN;
 
 #[cfg(windows)]
@@ -36,14 +47,22 @@ use aegis_service::dataplane::wintun::{WintunDevice, WintunShutdown};
 #[cfg(windows)]
 use aegis_service::dataplane::{DataPlaneDevice, DataPlaneShutdown};
 
+#[cfg(windows)]
 const ADAPTER_NAME: &str = "Aegis";
+#[cfg(windows)]
 const TUNNEL_TYPE: &str = "Aegis";
+#[cfg(windows)]
 const CLIENT_ADDR: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 99, 4, 23);
+#[cfg(windows)]
 const PREFIX_LEN: u8 = 16;
+#[cfg(windows)]
 const GATEWAY_ADDR: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 99, 0, 1);
 
+#[cfg(windows)]
 static SHUTDOWN: Mutex<Option<WintunShutdown>> = Mutex::new(None);
+#[cfg(windows)]
 static PACKETS_IN: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
 static PACKETS_OUT: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]
@@ -157,16 +176,18 @@ fn run() -> io::Result<()> {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("P1 exercises the Windows datapath and only builds on Windows.");
-    eprintln!("The Linux DataPlaneDevice for CI arrives with Phase 2 (docs/10-build-deploy.md §6).");
+    eprintln!("P1 exercises the Wintun datapath and only runs on Windows.");
+    eprintln!("The macOS datapath is `dataplane::utun`, exercised by aegis-service itself.");
     std::process::exit(1);
 }
 
+#[cfg(windows)]
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
     let i = args.iter().position(|a| a == flag)?;
     args.get(i + 1).cloned()
 }
 
+#[cfg(windows)]
 fn proto_name(p: u8) -> &'static str {
     match p {
         proto::ICMP => "icmp",
