@@ -22,10 +22,31 @@ use aegis_service::config::{config_path, Config};
 use aegis_service::supervisor::{DeviceFactory, Supervisor};
 
 fn main() {
+    // Started by the Service Control Manager rather than by a person. This has to be the very
+    // first thing: Windows expects the dispatcher within about 30 seconds of process start,
+    // and a service that prints to a console it does not have will panic on the first line.
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == aegis_service::scm::SERVICE_ARG) {
+        if let Err(e) = aegis_service::scm::run(service_body) {
+            eprintln!("aegis-service: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if let Err(e) = run() {
         eprintln!("aegis-service: {e}");
         std::process::exit(1);
     }
+}
+
+/// What the service does once Windows has been told it is running.
+///
+/// Silent by design: there is no console to print to. Everything worth saying goes to the
+/// supervisor's log, which the app shows.
+#[cfg(windows)]
+fn service_body(stop: &Arc<AtomicBool>) -> io::Result<()> {
+    serve(true, stop, |_| {})
 }
 
 fn run() -> io::Result<()> {
@@ -34,18 +55,35 @@ fn run() -> io::Result<()> {
         print_usage();
         return Ok(());
     }
-    let use_adapter = !args.iter().any(|a| a == "--no-adapter");
+    #[cfg(windows)]
+    {
+        use aegis_service::scm;
 
-    // Claim the machine before doing anything else. Two services cannot share the control
-    // pipe, and the second one would be a zombie rather than an error the user ever sees.
-    let _singleton = match aegis_service::ipc::acquire_single_instance() {
-        Ok(guard) => guard,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            println!("An Aegis service is already running; nothing to do.");
+        if args.iter().any(|a| a == "--install") {
+            let exe = std::env::current_exe()?;
+            scm::install(&exe)?;
+            println!("Installed and started {}.", scm::DISPLAY_NAME);
+            println!("  binary  {}", exe.display());
+            println!();
+            println!("It now starts with Windows and runs as LocalSystem, so the app no longer");
+            println!("needs to be run as Administrator. Remove it with --uninstall.");
             return Ok(());
         }
-        Err(e) => return Err(e),
-    };
+        if args.iter().any(|a| a == "--uninstall") {
+            scm::uninstall()?;
+            println!("Removed {}.", scm::DISPLAY_NAME);
+            return Ok(());
+        }
+        if args.iter().any(|a| a == "--status") {
+            match scm::state()? {
+                Some(state) => println!("{} is {}.", scm::DISPLAY_NAME, scm::describe_state(state)),
+                None => println!("{} is not installed. Install it with --install.", scm::DISPLAY_NAME),
+            }
+            return Ok(());
+        }
+    }
+
+    let use_adapter = !args.iter().any(|a| a == "--no-adapter");
 
     println!("aegis-service");
     println!("  config      {}", config_path().display());
@@ -72,47 +110,82 @@ fn run() -> io::Result<()> {
         }
     }
 
-    let factory: Option<DeviceFactory> = if use_adapter { Some(adapter_factory()) } else { None };
     if !use_adapter {
         println!("  adapter     disabled by --no-adapter (tunnel only, no traffic capture)");
     }
 
-    let supervisor = Supervisor::start(factory)?;
-    println!("  device key  {}", device_key_line(&supervisor));
-
     let stop = Arc::new(AtomicBool::new(false));
-    let ipc = aegis_service::ipc::spawn(Arc::clone(&supervisor), Arc::clone(&stop))?;
-    println!("  ipc         {}", aegis_ipc::PIPE_NAME);
-    println!("\nrunning. press Ctrl+C to stop.\n");
+    let result = serve(use_adapter, &stop, |supervisor| {
+        println!("  device key  {}", device_key_line(supervisor));
+        println!("  ipc         {}", aegis_ipc::PIPE_NAME);
+        println!("\nrunning. press Ctrl+C to stop.\n");
 
-    // Mirror events to the console so the service is observable without the UI attached.
-    let events = supervisor.subscribe().events;
-    let printer = thread::spawn(move || {
-        while let Ok(event) = events.recv() {
-            match event {
-                aegis_ipc::Event::Log(record) => {
-                    println!("  [{}] {}: {}", level(&record.level), record.target, record.message);
-                }
-                aegis_ipc::Event::StatusChanged(status) => {
-                    println!("  status: {}", describe(&status));
-                }
-                aegis_ipc::Event::Notice { severity, text } => {
-                    println!("  [{}] {text}", level(&severity));
-                }
-                aegis_ipc::Event::ForwardsChanged(forwards) => {
-                    println!("  forwarded ports: {}", forwards.len());
-                    for f in &forwards {
+        // Mirror events to the console so the service is observable without the UI attached.
+        // Detached rather than joined: the channel closes when the supervisor shuts down, so
+        // the thread ends on its own and there is nothing left to wait for.
+        let events = supervisor.subscribe().events;
+        thread::spawn(move || {
+            while let Ok(event) = events.recv() {
+                match event {
+                    aegis_ipc::Event::Log(record) => {
                         println!(
-                            "    {:>5}/{:<9} {:?} → {}:{}",
-                            f.public_port, f.protocol, f.state, f.local_host, f.local_port
+                            "  [{}] {}: {}",
+                            level(&record.level),
+                            record.target,
+                            record.message
                         );
                     }
+                    aegis_ipc::Event::StatusChanged(status) => {
+                        println!("  status: {}", describe(&status));
+                    }
+                    aegis_ipc::Event::Notice { severity, text } => {
+                        println!("  [{}] {text}", level(&severity));
+                    }
+                    aegis_ipc::Event::ForwardsChanged(forwards) => {
+                        println!("  forwarded ports: {}", forwards.len());
+                        for f in &forwards {
+                            println!(
+                                "    {:>5}/{:<9} {:?} → {}:{}",
+                                f.public_port, f.protocol, f.state, f.local_host, f.local_port
+                            );
+                        }
+                    }
+                    // One line per second of throughput would drown the log; the UI shows it.
+                    aegis_ipc::Event::Stats(_) => {}
                 }
-                // One line per second of throughput would drown the log; the UI shows these.
-                aegis_ipc::Event::Stats(_) => {}
             }
-        }
+        });
     });
+
+    if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists) {
+        println!("An Aegis service is already running; nothing to do.");
+        return Ok(());
+    }
+    result
+}
+
+/// Everything the service actually is, shared by the console and the SCM.
+///
+/// `ready` runs once the pipe is open, and is where the console prints its banner and starts
+/// mirroring events. As a service it does nothing, because there is nowhere for output to go.
+fn serve(
+    use_adapter: bool,
+    stop: &Arc<AtomicBool>,
+    ready: impl FnOnce(&Arc<Supervisor>),
+) -> io::Result<()> {
+    // Claim the machine before doing anything else. Two services cannot share the control
+    // pipe, and the second one would be a zombie rather than an error the user ever sees.
+    // Propagated rather than swallowed. As a service, exiting silently the moment something
+    // else holds the pipe looks to Windows like a service that starts and immediately stops,
+    // with no reason given anywhere — which is exactly the situation a stray console copy
+    // creates.
+    let _singleton = aegis_service::ipc::acquire_single_instance()?;
+
+    let factory: Option<DeviceFactory> = if use_adapter { Some(adapter_factory()) } else { None };
+    let supervisor = Supervisor::start(factory)?;
+    let ipc = aegis_service::ipc::spawn(Arc::clone(&supervisor), Arc::clone(stop))?;
+
+    ready(&supervisor);
 
     // The supervisor thread is the process's reason to live; park here until it stops.
     while !stop.load(Ordering::Acquire) {
@@ -121,7 +194,6 @@ fn run() -> io::Result<()> {
 
     supervisor.shutdown();
     let _ = ipc.join();
-    let _ = printer.join();
     Ok(())
 }
 
@@ -214,9 +286,15 @@ fn print_usage() {
         "\
 aegis-service — Aegis VPN networking service
 
-  --console      run in the foreground (currently the only mode)
+  --console      run in the foreground
   --no-adapter   do not create a virtual adapter; maintain the tunnel only
+  --install      register as a Windows service, start it, and start it at every boot
+  --uninstall    stop and remove that service
+  --status       report whether the service is installed and running
   -h, --help     this message
+
+--install and --uninstall need an elevated prompt. Once installed, the service runs as
+LocalSystem and the app does not need to be elevated at all.
 
 The UI connects over the named pipe and holds no authority of its own: every request is
 re-authorized here (docs/03-windows-client.md §7)."

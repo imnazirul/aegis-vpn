@@ -127,13 +127,26 @@ impl ServiceClient {
         }
 
         let mut opened = PipeHandle::connect_client(PIPE_NAME);
+        let absent =
+            |r: &io::Result<PipeHandle>| r.as_ref().err().is_some_and(|e| e.kind() == io::ErrorKind::NotFound);
 
-        // Nothing is listening. In a development build that means no service has been started
-        // yet, so start one and wait briefly for its pipe. In a release build the service is
-        // installed by the MSI as an auto-start Windows service and is already running, so a
-        // failure here is a real fault to report rather than paper over.
-        let absent = opened.as_ref().err().is_some_and(|e| e.kind() == io::ErrorKind::NotFound);
-        if absent
+        // The service is registered to start with Windows, so on a fresh login it is often
+        // still coming up when the user opens the app. Waiting a moment is the difference
+        // between "connect" and a screen telling them something is wrong when nothing is.
+        if absent(&opened) {
+            for _ in 0..12 {
+                thread::sleep(Duration::from_millis(150));
+                opened = PipeHandle::connect_client(PIPE_NAME);
+                if !absent(&opened) {
+                    break;
+                }
+            }
+        }
+
+        // Still nothing. In a development build there is no installer to have registered it,
+        // so offer to do that now; the elevation prompt is the user's, not ours. Tried once
+        // per session, so a service that refuses to come up is not asked for repeatedly.
+        if absent(&opened)
             && cfg!(debug_assertions)
             && !self.autostart_tried.swap(true, Ordering::AcqRel)
             && start_service().is_ok()
@@ -141,7 +154,7 @@ impl ServiceClient {
             for _ in 0..30 {
                 thread::sleep(Duration::from_millis(100));
                 opened = PipeHandle::connect_client(PIPE_NAME);
-                if opened.is_ok() {
+                if !absent(&opened) {
                     break;
                 }
             }
@@ -223,37 +236,82 @@ fn spawn_reader(
 
 /// Start a service process.
 ///
-/// **Development convenience only.** A shipped build installs `aegis-service` through the MSI
-/// as an auto-start Windows service running as LocalSystem, so it is already running before
-/// the app opens, and the UI never launches it: an unprivileged process that could start a
-/// privileged one would be an escalation path. What this spawns is an ordinary, unelevated
-/// copy — the same thing a developer would type in a terminal.
+/// Ask Windows to install and start the privileged service, with a UAC prompt.
+///
+/// The app never elevates itself and never starts a privileged process directly. It asks the
+/// shell to run `aegis-service --install` with the `runas` verb, which is a prompt the *user*
+/// approves. Everything the elevated process then does is fixed at compile time and visible in
+/// `scm::install`: register the service to run as LocalSystem, and start it.
+///
+/// This replaced spawning an ordinary unelevated copy, which was worse than useless. That copy
+/// could open the control pipe and answer the UI, so the app looked connected to a working
+/// service — but it had no privilege to create a network adapter, so every connection attempt
+/// failed with "needs to run as Administrator" and the only way out was to elevate the whole
+/// app, which is precisely the shape this design exists to avoid.
 ///
 /// # Errors
-/// If the binary cannot be found or the process cannot be created.
+/// If the service binary cannot be found, or the user declines the prompt.
 pub fn start_service() -> io::Result<()> {
     let exe = locate_service()?;
-    let mut command = std::process::Command::new(&exe);
-    command.arg("--console");
-
-    // No `--no-adapter`. It was here while the Wintun data plane was still being written, and
-    // it meant every service the app started came up tunnel-only: handshaking, taking an
-    // address, reporting Connected, and routing nothing. Set AEGIS_NO_ADAPTER to get that mode
-    // back deliberately.
-    if std::env::var_os("AEGIS_NO_ADAPTER").is_some() {
-        command.arg("--no-adapter");
-    }
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: the service's output is surfaced in the app's Logs tab, so a
-        // console window would only be noise.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
+        elevated_install(&exe)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "starting the service from the app is only implemented on Windows",
+        ))
+    }
+}
+
+/// Run `aegis-service --install` through the shell's elevation prompt.
+#[cfg(windows)]
+fn elevated_install(exe: &std::path::Path) -> io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    fn wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    command.spawn().map(|_| ())
+    let verb = wide(OsStr::new("runas"));
+    let file = wide(exe.as_os_str());
+    let args = wide(OsStr::new("--install"));
+
+    // SAFETY: every pointer is a NUL-terminated buffer that outlives the call, or null.
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            args.as_ptr(),
+            std::ptr::null(),
+            SW_HIDE as i32,
+        )
+    };
+
+    // ShellExecuteW returns a value greater than 32 on success. It is typed as a handle for
+    // historical reasons and is not one.
+    let code = rc as isize;
+    if code > 32 {
+        return Ok(());
+    }
+    Err(match u32::try_from(code).unwrap_or(0) {
+        // SE_ERR_ACCESSDENIED — the user dismissed the prompt.
+        5 => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Windows asked for permission to install the Aegis service and the request was \
+             declined. The service needs it once, to register itself; after that the app runs \
+             with no privileges at all.",
+        ),
+        other => io::Error::other(format!("could not start the installer (shell error {other})")),
+    })
 }
 
 /// Find the service binary.
@@ -295,11 +353,14 @@ fn locate_service() -> io::Result<std::path::PathBuf> {
     Err(io::Error::new(
         io::ErrorKind::NotFound,
         format!(
-            "{name} is not installed alongside the app ({}).\n\n\
-             A packaged build expects the installer to place the service there and register \
-             it to start automatically. That installer does not exist yet — see \
-             docs/10-build-deploy.md §3 — so a build produced with `tauri build` has no \
-             service to talk to. Run from a checkout for now.",
+            "{name} is not beside the app ({}).\n\n\
+             It is bundled as a sidecar, so this usually means the app was packaged without \
+             staging it. Build with `npm run app:build` rather than `tauri build` — that \
+             compiles the service and puts it where the bundler expects it.\n\n\
+             Once you have it, register it once from an elevated prompt:\n\
+             \x20   {name} --install\n\n\
+             After that it starts with Windows as LocalSystem and this app never needs to be \
+             elevated.",
             dir.display()
         ),
     ))

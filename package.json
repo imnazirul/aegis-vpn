@@ -9,7 +9,10 @@
     "lint": "eslint",
     "dev": "next dev",
     "build": "next build",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "service:stage": "node scripts/stage-service.mjs",
+    "app:dev": "node scripts/stage-service.mjs && tauri dev",
+    "app:build": "node scripts/stage-service.mjs --release && tauri build"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.11.1",

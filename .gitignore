@@ -46,3 +46,7 @@ next-env.d.ts
 
 # third-party driver binary - see docs/00-overview.md §1
 wintun.dll
+
+# Staged by scripts/stage-service.mjs; a build product, not source.
+src-tauri/binaries/
+src-tauri/wintun.dll

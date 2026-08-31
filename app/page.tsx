@@ -182,10 +182,11 @@ function ServiceDown({ reason }: { reason: string | null }) {
 
   return (
     <div className="mx-auto max-w-lg rounded-xl border border-border bg-surface p-6">
-      <h1 className="text-lg font-semibold">The Aegis service is not running</h1>
+      <h1 className="text-lg font-semibold">Aegis is not set up yet</h1>
       <p className="mt-2 text-sm text-muted">
-        The app talks to a privileged background service over a local pipe. Nothing here can
-        connect until that service is up — by design: the UI holds no authority of its own.
+        Aegis keeps everything that touches your network in a background service, so the app
+        itself never needs administrator rights. Setting it up takes one click and one
+        permission prompt, and it starts with Windows from then on.
       </p>
 
       <button
@@ -194,7 +195,7 @@ function ServiceDown({ reason }: { reason: string | null }) {
         disabled={starting}
         className="mt-4 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
       >
-        {starting ? "Starting…" : "Start the service"}
+        {starting ? "Setting up…" : "Set up Aegis"}
       </button>
 
       {startError && (
@@ -203,11 +204,7 @@ function ServiceDown({ reason }: { reason: string | null }) {
         </p>
       )}
 
-      <p className="mt-4 text-sm text-muted">Or start it yourself:</p>
-      <pre className="selectable mt-2 overflow-x-auto rounded-md bg-surface-2 p-3 font-mono text-xs">
-        cargo run -p aegis-service --bin aegis-service -- --console --no-adapter
-      </pre>
-      {reason && <p className="mt-3 text-xs text-muted">Last error: {reason}</p>}
+      {reason && <p className="mt-4 text-xs text-muted">Details: {reason}</p>}
     </div>
   );
 }

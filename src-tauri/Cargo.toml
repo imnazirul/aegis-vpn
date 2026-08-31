@@ -26,3 +26,8 @@ tauri-plugin-log = "2"
 aegis-ipc = { path = "../crates/aegis-ipc" }
 aegis-pipe = { path = "../crates/aegis-pipe" }
 
+# Only to ask Windows for an elevation prompt when installing the service; the app itself
+# never runs elevated.
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.59"
+features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"]

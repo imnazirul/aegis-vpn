@@ -19,3 +19,7 @@ pub mod tunnel;
 
 pub mod netcfg;
 pub mod relay;
+
+/// Windows Service Control Manager integration.
+#[cfg(windows)]
+pub mod scm;

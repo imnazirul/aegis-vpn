@@ -66,13 +66,16 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets --target aarch64-apple-darwin
 
-      - name: Build the privileged service
-        run: cargo build --release -p aegis-service --bin aegis-service --target aarch64-apple-darwin
+      - name: Install frontend dependencies
+        run: npm ci
+
+      # Builds the service and copies it to where the bundler looks for a sidecar. Without
+      # this the bundle step fails: `externalBin` names a file that has to already exist.
+      - name: Build and stage the privileged service
+        run: node scripts/stage-service.mjs --release
 
       - name: Build the frontend
-        run: |
-          npm ci
-          npm run build
+        run: npm run build
 
       - name: Build the app and package the dmg
         run: npx tauri build --target aarch64-apple-darwin

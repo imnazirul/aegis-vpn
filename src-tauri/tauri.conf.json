@@ -54,6 +54,9 @@
           "height": 400
         }
       }
-    }
+    },
+    "externalBin": [
+      "binaries/aegis-service"
+    ]
   }
 }
