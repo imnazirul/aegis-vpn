@@ -41,6 +41,17 @@ pub use imp::{PipeEnd, PipeHandle};
 #[derive(Debug)]
 pub struct PipeHandle;
 
+/// Nothing to release — but the Windows type closes its handle here, and callers use
+/// `drop(pipe)` to mean "disconnect this client".
+///
+/// Matching that shape is the stub's whole job. Without it, a `drop` that is meaningful on
+/// Windows becomes a no-op everywhere else, and the compiler rightly refuses code that reads
+/// as if it does something.
+#[cfg(not(windows))]
+impl Drop for PipeHandle {
+    fn drop(&mut self) {}
+}
+
 #[cfg(not(windows))]
 impl PipeHandle {
     /// Always fails.
