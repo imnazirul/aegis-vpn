@@ -3,6 +3,7 @@
 import { useCallback, useRef, useState } from "react";
 
 import { service } from "@/lib/ipc";
+import { ServiceDown } from "./ServiceDown";
 import { useService } from "./ServiceProvider";
 
 /**
@@ -39,10 +40,14 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   // The service answered, and it has no control plane configured. Nothing to gate.
   if (accountKnown && !account.configured) return <>{children}</>;
 
-  // Reached the service but it will not say who is signed in — an old service binary, or the
-  // control plane is unreachable. Either way the honest thing is to say so, not to open the
-  // connect screen and let the press fail in a way that names nothing.
-  if (!linked || !accountKnown) return <ServiceUnavailable reason={linkError} />;
+  // The service is not there. This screen carries the one action that fixes it, which is why
+  // it is shared with the status page rather than reinvented here — a gate that says "not
+  // responding" and offers only a retry is a dead end.
+  if (!linked) return <ServiceDown reason={linkError} />;
+
+  // Reached, but it will not say who is signed in — an old service binary, or the control plane
+  // is unreachable from it. Starting the service is not the fix, so this is its own screen.
+  if (!accountKnown) return <AccountUnknown />;
 
   if (!account.signed_in) return <AuthScreen />;
   if (!account.email_verified) return <VerifyScreen email={account.email} />;
@@ -62,27 +67,34 @@ function Booting() {
   );
 }
 
-/** The service is not there, or will not say who is signed in. */
-function ServiceUnavailable({ reason }: { reason: string | null }) {
+/** Running, but it will not say who is signed in. */
+function AccountUnknown() {
   const { refresh } = useService();
+  const [busy, setBusy] = useState(false);
   return (
     <Centred>
-      <h1 className="text-xl font-semibold tracking-tight">The Aegis service is not responding</h1>
+      <h1 className="text-xl font-semibold tracking-tight">Cannot check your account</h1>
       <p className="mt-2 text-sm text-muted">
-        The background service holds your session and does the privileged work. Nothing can be
-        signed in to until it answers.
+        Aegis is running, but it could not reach the account service. That is usually the
+        network. Nothing is signed in to until it answers, so the VPN stays where it is.
       </p>
-      {reason && (
-        <p className="mt-4 rounded-md border border-border bg-surface-2 px-3 py-2 font-mono text-xs text-muted">
-          {reason}
-        </p>
-      )}
       <button
         type="button"
-        onClick={() => void refresh()}
-        className="mt-6 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90"
+        disabled={busy}
+        onClick={async () => {
+          setBusy(true);
+          try {
+            await refresh();
+          } finally {
+            setBusy(false);
+          }
+        }}
+        className="mt-6 flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
       >
-        Try again
+        {busy && (
+          <span className="size-3.5 animate-spin rounded-full border-2 border-current border-t-transparent opacity-70" />
+        )}
+        {busy ? "Checking…" : "Try again"}
       </button>
     </Centred>
   );

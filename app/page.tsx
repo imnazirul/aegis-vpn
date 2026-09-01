@@ -1,15 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { ServiceDown } from "./components/ServiceDown";
 import { useService } from "./components/ServiceProvider";
-import {
-  formatBytes,
-  formatDuration,
-  formatRate,
-  service,
-  type ConnectionStatus,
-} from "@/lib/ipc";
+import { formatBytes, formatDuration, formatRate, type ConnectionStatus } from "@/lib/ipc";
 
 export default function StatusPage() {
   const { status, stats, linked, linkError, actionError, account, connect, disconnect } =
@@ -228,51 +222,3 @@ function Row({ label, value, mono }: { label: string; value: string; mono?: bool
   );
 }
 
-function ServiceDown({ reason }: { reason: string | null }) {
-  const { refresh } = useService();
-  const [starting, setStarting] = useState(false);
-  const [startError, setStartError] = useState<string | null>(null);
-
-  const start = async () => {
-    setStarting(true);
-    setStartError(null);
-    try {
-      await service.start();
-      // Give it a moment to create its pipe, then re-read everything.
-      await new Promise((r) => setTimeout(r, 800));
-      await refresh();
-    } catch (e) {
-      setStartError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setStarting(false);
-    }
-  };
-
-  return (
-    <div className="mx-auto max-w-lg rounded-xl border border-border bg-surface p-6">
-      <h1 className="text-lg font-semibold">Aegis is not set up yet</h1>
-      <p className="mt-2 text-sm text-muted">
-        Aegis keeps everything that touches your network in a background service, so the app
-        itself never needs administrator rights. Setting it up takes one click and one
-        permission prompt, and it starts with Windows from then on.
-      </p>
-
-      <button
-        type="button"
-        onClick={() => void start()}
-        disabled={starting}
-        className="mt-4 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
-      >
-        {starting ? "Setting up…" : "Set up Aegis"}
-      </button>
-
-      {startError && (
-        <p className="mt-3 rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">
-          {startError}
-        </p>
-      )}
-
-      {reason && <p className="mt-4 text-xs text-muted">Details: {reason}</p>}
-    </div>
-  );
-}
