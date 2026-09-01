@@ -130,9 +130,25 @@ fn current_user_sid() -> io::Result<String> {
 }
 
 /// Proof that this process is the only service running.
+///
+/// Present on every platform, holding a mutex handle on Windows and nothing elsewhere. The
+/// shape matters as much as the contents: a stub that returned `()` instead would make
+/// `let _singleton = acquire_single_instance()?` a binding of unit — correct on Windows, a
+/// lint error everywhere else, and the same code either way.
 #[cfg(windows)]
 #[derive(Debug)]
 pub struct SingleInstance(isize);
+
+/// Nothing to hold, but the Windows type releases a mutex when it is dropped and callers rely
+/// on holding it for the process's lifetime.
+#[cfg(not(windows))]
+#[derive(Debug)]
+pub struct SingleInstance;
+
+#[cfg(not(windows))]
+impl Drop for SingleInstance {
+    fn drop(&mut self) {}
+}
 
 #[cfg(windows)]
 impl Drop for SingleInstance {
@@ -171,13 +187,13 @@ pub fn acquire_single_instance() -> io::Result<SingleInstance> {
     Ok(SingleInstance(handle as isize))
 }
 
-/// Not applicable off Windows.
+/// Not applicable off Windows: nothing enforces a single instance there yet.
 ///
 /// # Errors
 /// Never.
 #[cfg(not(windows))]
-pub fn acquire_single_instance() -> io::Result<()> {
-    Ok(())
+pub fn acquire_single_instance() -> io::Result<SingleInstance> {
+    Ok(SingleInstance)
 }
 
 /// Serve UI connections until `stop` is set.

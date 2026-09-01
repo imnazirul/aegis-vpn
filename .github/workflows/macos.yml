@@ -44,6 +44,11 @@ jobs:
           node-version: 20
           cache: npm
 
+      # Costs a second and catches the mistake that has broken this workflow most often:
+      # something used only from cfg(windows) code, which is dead code everywhere else.
+      - name: Check platform gates
+        run: node scripts/check-platform-gates.mjs
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
@@ -55,16 +60,19 @@ jobs:
             .
             src-tauri
 
+      # Lint first, and with --keep-going: it is the step that finds the platform problems,
+      # and stopping at the first crate means one push per error. Everything that can be
+      # reported should be reported in a single run.
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --keep-going --target aarch64-apple-darwin
+
       # ── the parts that are meant to work on macOS today ──────────────────────────────────
       #
       # The protocol, crypto, tunnel, port-forwarding registry and local relay are all
       # platform-independent, and this is the first time they run anywhere but Windows. If the
       # relay's socket handling has a Windows assumption baked into it, this is where it shows.
       - name: Test the portable core
-        run: cargo test --workspace --target aarch64-apple-darwin
-
-      - name: Lint
-        run: cargo clippy --workspace --all-targets --target aarch64-apple-darwin
+        run: cargo test --workspace --no-fail-fast --target aarch64-apple-darwin
 
       - name: Install frontend dependencies
         run: npm ci
