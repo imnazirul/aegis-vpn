@@ -53,6 +53,11 @@ pub enum ConnectionStatus {
         /// Why the previous attempt ended.
         reason: String,
     },
+    /// Tearing the session down: closing the tunnel and putting the machine back.
+    ///
+    /// Not instant — routes, DNS and the adapter all have to be undone — so it is a state of its
+    /// own rather than a gap between Connected and Disconnected.
+    Disconnecting,
     /// Stopped with an error the user must see.
     Failed {
         /// Human-readable cause.
@@ -324,8 +329,13 @@ pub enum Request {
     },
     /// Sign out, forgetting the stored token.
     SignOut,
-    /// Ask the control plane to send another confirmation email.
+    /// Ask the control plane to send another confirmation code.
     ResendVerification,
+    /// Submit the code from the confirmation email.
+    VerifyEmail {
+        /// What the user typed. Non-digits are stripped before it is checked.
+        code: String,
+    },
     /// The forwarded ports this device holds.
     ListForwards,
     /// Reserve a public port. `public_port` of `None` lets the server choose.
@@ -615,6 +625,7 @@ mod tests {
                 next_in_secs: 8,
                 reason: "timeout".into(),
             },
+            ConnectionStatus::Disconnecting,
             ConnectionStatus::Failed { reason: "impostor".into() },
         ];
 
@@ -642,6 +653,7 @@ mod tests {
             Request::SignIn { email: "a@example.com".into(), password: "a passphrase".into() },
             Request::SignOut,
             Request::ResendVerification,
+            Request::VerifyEmail { code: "123456".into() },
         ];
 
         let period = PeriodView {

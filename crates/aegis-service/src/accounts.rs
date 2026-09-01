@@ -174,6 +174,18 @@ impl Accounts {
         self.client()?.resend_verification(&token)
     }
 
+    /// Submit the confirmation code, then re-read the account.
+    ///
+    /// # Errors
+    /// [`AccountError::SignedOut`] with no session, or whatever the control plane said.
+    pub fn verify_email(&self, code: &str) -> Result<AccountView, AccountError> {
+        let token = crate::credentials::load().ok_or(AccountError::SignedOut)?;
+        self.client()?.verify_email(&token, code)?;
+        // Read it back rather than assuming: the view the UI renders should be what the server
+        // says, not what we hoped the call did.
+        self.refresh_with(&token)
+    }
+
     /// Forget the token, here and on the control plane.
     ///
     /// The local token is cleared first and unconditionally. Telling the server is best effort:

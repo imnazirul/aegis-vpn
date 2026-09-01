@@ -151,6 +151,18 @@ struct Shared {
 }
 
 impl Shared {
+    /// The status right now.
+    fn status(&self) -> ConnectionStatus {
+        self.status.lock().expect("status mutex").clone()
+    }
+
+    /// Come to rest after a session ends.
+    fn settle(&self) {
+        if let Some(resting) = resting_status(&self.status()) {
+            self.set_status(resting);
+        }
+    }
+
     fn set_status(&self, status: ConnectionStatus) {
         *self.status.lock().expect("status mutex") = status.clone();
         self.emit(Event::StatusChanged(status));
@@ -486,6 +498,14 @@ impl Supervisor {
             Request::GetAccount => Response::Account(Box::new(self.account_state())),
             Request::SignUp { email, password } => self.sign_up(&email, &password),
             Request::SignIn { email, password } => self.sign_in(&email, &password),
+            Request::VerifyEmail { code } => match self.shared.accounts.verify_email(&code) {
+                Ok(view) => {
+                    self.shared.log(Severity::Info, "account", "email address confirmed");
+                    self.shared.emit(Event::AccountChanged(Box::new(view.clone())));
+                    Response::Account(Box::new(view))
+                }
+                Err(e) => Response::Error { code: e.code().to_owned(), message: e.to_string() },
+            },
             Request::ResendVerification => match self.shared.accounts.resend_verification() {
                 Ok(()) => {
                     self.shared.log(Severity::Info, "account", "confirmation email requested");
@@ -1034,9 +1054,19 @@ fn worker_loop(
                 attempt = 0;
                 sticky_ip = Some(tunnel.params().assigned_v4);
                 let stop = Arc::new(AtomicBool::new(false));
-                run_session(shared, tunnel, &entry, factory.as_ref(), commands, &stop, &mut want);
+                let ending =
+                    run_session(shared, tunnel, &entry, factory.as_ref(), commands, &stop, &mut want);
+                if ending == SessionEnd::Shutdown {
+                    break;
+                }
                 if want.is_some() {
                     shared.log(Severity::Warning, "tunnel", "session ended; reconnecting");
+                } else {
+                    // The session is over and nothing is going to replace it. Without this the
+                    // status stayed at whatever the session last set — `Connected` — until the
+                    // *next* command happened to reach the arm above, which is why disconnecting
+                    // used to take two presses to show.
+                    shared.settle();
                 }
             }
             Err(TunnelError::Impostor) => {
@@ -1063,11 +1093,24 @@ fn worker_loop(
                 });
                 // Sleep in slices so a Disconnect during backoff is acted on promptly.
                 for _ in 0..wait * 5 {
-                    if matches!(commands.try_recv(), Ok(Command::Disconnect) | Ok(Command::Shutdown))
-                    {
-                        want = None;
-                        shared.set_status(ConnectionStatus::Disconnected);
-                        break;
+                    match commands.try_recv() {
+                        Ok(Command::Disconnect) => {
+                            want = None;
+                            shared.set_status(ConnectionStatus::Disconnected);
+                            break;
+                        }
+                        // Swallowing this would leave `shutdown()` joining a thread that is
+                        // never going to return.
+                        Ok(Command::Shutdown) => {
+                            shared.set_status(ConnectionStatus::Disconnected);
+                            return;
+                        }
+                        Ok(Command::Connect(id)) => {
+                            want = Some(id);
+                            attempt = 0;
+                            break;
+                        }
+                        Err(_) => {}
                     }
                     thread::sleep(Duration::from_millis(200));
                 }
@@ -1113,6 +1156,34 @@ fn connect_once(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// What to show once a session has ended and nothing is going to replace it.
+///
+/// Idle is two different things and the difference is the whole point: `Failed` carries a reason
+/// the user has to read, so it stands; anything else — `Connected` above all — is a lie the
+/// moment the tunnel is gone.
+///
+/// `None` means the status already says the right thing and should not be touched.
+fn resting_status(current: &ConnectionStatus) -> Option<ConnectionStatus> {
+    match current {
+        ConnectionStatus::Failed { .. } | ConnectionStatus::Disconnected => None,
+        _ => Some(ConnectionStatus::Disconnected),
+    }
+}
+
+/// Why a session ended, as far as the loop above has to care.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionEnd {
+    /// The tunnel closed. `want` says whether to dial again.
+    Ended,
+    /// The service is stopping.
+    ///
+    /// This has to travel back up. `Supervisor::shutdown` sends exactly one `Shutdown` and then
+    /// joins the worker; if the session consumed that command and merely ended, the loop above
+    /// would spin forever waiting for a second one that is never sent, and the join would never
+    /// return — a hang on exit, but only ever while connected.
+    Shutdown,
+}
+
 fn run_session(
     shared: &Arc<Shared>,
     tunnel: Tunnel,
@@ -1121,7 +1192,7 @@ fn run_session(
     commands: &Receiver<Command>,
     stop: &Arc<AtomicBool>,
     want: &mut Option<Option<String>>,
-) {
+) -> SessionEnd {
     let params = tunnel.params().clone();
     shared.set_status(ConnectionStatus::ConfiguringNetwork);
 
@@ -1138,7 +1209,7 @@ fn run_session(
                 // Do not retry: a missing driver or missing privilege will still be missing in
                 // two seconds, and a reconnect loop would bury the reason.
                 *want = None;
-                return;
+                return SessionEnd::Ended;
             }
         },
         // `--no-adapter`, asked for explicitly. The session and its authentication are still
@@ -1168,7 +1239,7 @@ fn run_session(
                     format!("could not undo {}: {err}", mutation.describe()),
                 );
             }
-            return;
+            return SessionEnd::Ended;
         }
         shared.log(
             Severity::Info,
@@ -1186,7 +1257,7 @@ fn run_session(
                 format!("could not undo {}: {err}", mutation.describe()),
             );
         }
-        return;
+        return SessionEnd::Ended;
     };
     let tx = Arc::new(Mutex::new(tx));
     let rx = Arc::new(Mutex::new(rx));
@@ -1249,6 +1320,8 @@ fn run_session(
             }
         });
     }
+
+    let mut ending = SessionEnd::Ended;
 
     thread::scope(|scope| {
         // ── tunnel → OS ───────────────────────────────────────────────────────────────────
@@ -1316,9 +1389,18 @@ fn run_session(
         let mut last_rx = 0u64;
 
         loop {
-            match commands.recv_timeout(Duration::from_millis(200)) {
-                Ok(Command::Disconnect) | Ok(Command::Shutdown) => {
+            let command = commands.recv_timeout(Duration::from_millis(200));
+            match command {
+                Ok(command @ (Command::Disconnect | Command::Shutdown)) => {
                     *want = None;
+                    // Teardown is not instant: the close frame goes out, every route, DNS entry
+                    // and firewall rule is rolled back, and only then does the adapter go. Say
+                    // what is happening, or the second or two after the press reads as nothing
+                    // having happened.
+                    shared.set_status(ConnectionStatus::Disconnecting);
+                    if matches!(command, Command::Shutdown) {
+                        ending = SessionEnd::Shutdown;
+                    }
                     tx.lock().expect("tx mutex").disconnect();
                     break;
                 }
@@ -1391,4 +1473,61 @@ fn run_session(
         drop(dev);
     }
     shared.log(Severity::Info, "tunnel", "session closed");
+    ending
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resting_status, ConnectedInfo, ConnectionStatus};
+
+    fn connected() -> ConnectionStatus {
+        ConnectionStatus::Connected(Box::new(ConnectedInfo {
+            node_id: "n1".into(),
+            node_name: "Amsterdam".into(),
+            endpoint: "203.0.113.1:51820".into(),
+            tunnel_ip: "10.7.0.2".into(),
+            dns: vec!["10.7.0.1".into()],
+            mtu: 1380,
+            cipher: "ChaCha20-Poly1305".into(),
+            connected_at: 0,
+        }))
+    }
+
+    #[test]
+    fn a_finished_session_does_not_leave_connected_on_screen() {
+        // The bug this exists for: a disconnect ended the session and cleared the intent, but
+        // left the status alone, so the UI went on saying Connected. The next press was then
+        // read by the loop above — which is why disconnecting appeared to need two.
+        assert_eq!(resting_status(&connected()), Some(ConnectionStatus::Disconnected));
+        assert_eq!(
+            resting_status(&ConnectionStatus::Disconnecting),
+            Some(ConnectionStatus::Disconnected)
+        );
+        assert_eq!(
+            resting_status(&ConnectionStatus::Handshaking { node: "Amsterdam".into() }),
+            Some(ConnectionStatus::Disconnected)
+        );
+        assert_eq!(
+            resting_status(&ConnectionStatus::Reconnecting {
+                attempt: 3,
+                next_in_secs: 5,
+                reason: "timed out".into(),
+            }),
+            Some(ConnectionStatus::Disconnected)
+        );
+    }
+
+    #[test]
+    fn a_reason_the_user_has_to_read_survives() {
+        // Failure is the one idle state that must not be flattened: "not connected" tells
+        // someone whose account is blocked nothing at all about why.
+        let failed = ConnectionStatus::Failed { reason: "this account is blocked".into() };
+        assert_eq!(resting_status(&failed), None);
+    }
+
+    #[test]
+    fn already_at_rest_is_left_alone() {
+        // No event, so nothing downstream re-renders on a status that did not change.
+        assert_eq!(resting_status(&ConnectionStatus::Disconnected), None);
+    }
 }

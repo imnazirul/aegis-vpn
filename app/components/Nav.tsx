@@ -73,6 +73,8 @@ function shortLabel(state: string): string {
       return "not connected";
     case "reconnecting":
       return "reconnecting";
+    case "disconnecting":
+      return "disconnecting";
     case "failed":
       return "failed";
     default:

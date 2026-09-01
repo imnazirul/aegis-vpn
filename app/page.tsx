@@ -46,11 +46,20 @@ export default function StatusPage() {
             }
           : null;
 
-  const busy =
+  /* On the way up: the button offers a way out, so it stays live. */
+  const connecting =
     status.state === "handshaking" ||
     status.state === "configuring_network" ||
     status.state === "authenticating" ||
     status.state === "reconnecting";
+
+  /*
+   * On the way down: nothing to offer. Teardown rolls back every route, DNS entry and firewall
+   * rule before the adapter goes, which takes a moment on a busy machine, and a second press
+   * during that moment does nothing but look broken. So the button reports rather than invites.
+   */
+  const disconnecting = status.state === "disconnecting";
+  const busy = connecting || disconnecting;
 
   return (
     <div className="mx-auto flex max-w-2xl flex-col gap-5">
@@ -72,14 +81,16 @@ export default function StatusPage() {
           ) : (
             <button
               type="button"
-              onClick={() => (connected || busy ? void disconnect() : void connect())}
-              className={`shrink-0 rounded-lg px-5 py-2.5 text-sm font-medium transition-colors ${
+              disabled={disconnecting}
+              onClick={() => (connected || connecting ? void disconnect() : void connect())}
+              className={`flex shrink-0 items-center gap-2 rounded-lg px-5 py-2.5 text-sm font-medium transition-colors disabled:cursor-default disabled:opacity-70 ${
                 connected || busy
-                  ? "border border-border bg-surface-2 hover:bg-border"
+                  ? "border border-border bg-surface-2 enabled:hover:bg-border"
                   : "bg-accent text-white hover:opacity-90"
               }`}
             >
-              {connected || busy ? "Disconnect" : "Connect"}
+              {disconnecting && <Spinner />}
+              {disconnecting ? "Disconnecting…" : connected || connecting ? "Disconnect" : "Connect"}
             </button>
           )}
         </div>
@@ -164,6 +175,8 @@ function headline(status: ConnectionStatus): string {
       return "Configuring network…";
     case "reconnecting":
       return "Reconnecting…";
+    case "disconnecting":
+      return "Disconnecting…";
     case "failed":
       return "Connection failed";
   }
@@ -179,9 +192,21 @@ function detail(status: ConnectionStatus): string {
       return status.reason;
     case "reconnecting":
       return status.reason;
+    case "disconnecting":
+      return "Closing the tunnel and putting your network settings back.";
     default:
       return "Establishing an encrypted tunnel.";
   }
+}
+
+/** The turning ring shown while something is in flight. */
+function Spinner() {
+  return (
+    <span
+      aria-hidden="true"
+      className="size-3.5 animate-spin rounded-full border-2 border-current border-t-transparent opacity-70"
+    />
+  );
 }
 
 function Metric({ label, value, sub }: { label: string; value: string; sub: string }) {

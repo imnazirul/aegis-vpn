@@ -33,6 +33,7 @@ export type ConnectionStatus =
   | { state: "configuring_network" }
   | ({ state: "connected" } & ConnectedInfo)
   | { state: "reconnecting"; attempt: number; next_in_secs: number; reason: string }
+  | { state: "disconnecting" }
   | { state: "failed"; reason: string };
 
 export interface StatsSnapshot {
@@ -156,6 +157,7 @@ export type Request =
   | { op: "sign_in"; email: string; password: string }
   | { op: "sign_out" }
   | { op: "resend_verification" }
+  | { op: "verify_email"; code: string }
   | { op: "list_forwards" }
   | {
       op: "create_forward";
@@ -288,6 +290,10 @@ export const service = {
 
   async resendVerification(): Promise<void> {
     await call({ op: "resend_verification" }, "ok");
+  },
+
+  async verifyEmail(code: string): Promise<AccountView> {
+    return (await call({ op: "verify_email", code }, "account")).data;
   },
 
   async logs(max = 200): Promise<LogRecord[]> {

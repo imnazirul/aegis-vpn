@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useRef, useState } from "react";
 
 import { service } from "@/lib/ipc";
 import { useService } from "./ServiceProvider";
@@ -16,20 +16,76 @@ import { useService } from "./ServiceProvider";
  * So this sits above every screen and shows the one thing the person has to do — sign in,
  * confirm their email, or ask an administrator — instead of a VPN they cannot use.
  *
- * A build with no control plane (`configured: false`) passes straight through. The device key is
- * the identity there, and there is nothing to sign in to.
+ * # Unknown is not the same as allowed
+ *
+ * At launch nothing has been read from the service yet, and an `AccountView` cannot tell
+ * "signed out" apart from "not asked yet". Falling through to the app on that default is what
+ * put the connect screen on screen first. So the rule here is the strict one: the app renders
+ * only once the account is *known* and in order, and every other case gets a screen of its own
+ * — a brief neutral one while the service is being read, the sign-in form once it says nobody
+ * is signed in.
+ *
+ * A build with no control plane (`configured: false`) passes through, but only after the
+ * service has actually said so. The device key is the identity there and there is nothing to
+ * sign in to.
  */
 export function AuthGate({ children }: { children: React.ReactNode }) {
-  const { linked, account } = useService();
+  const { ready, linked, accountKnown, account, linkError } = useService();
 
-  // Nothing is known yet: the service has not answered. Showing a sign-in form here would make
-  // it flash on every launch before the real state arrives.
-  if (!linked || !account.configured) return <>{children}</>;
+  // Still reading. A neutral screen, so the sign-in form does not flash on every launch for
+  // someone who is already signed in.
+  if (!ready) return <Booting />;
+
+  // The service answered, and it has no control plane configured. Nothing to gate.
+  if (accountKnown && !account.configured) return <>{children}</>;
+
+  // Reached the service but it will not say who is signed in — an old service binary, or the
+  // control plane is unreachable. Either way the honest thing is to say so, not to open the
+  // connect screen and let the press fail in a way that names nothing.
+  if (!linked || !accountKnown) return <ServiceUnavailable reason={linkError} />;
 
   if (!account.signed_in) return <AuthScreen />;
   if (!account.email_verified) return <VerifyScreen email={account.email} />;
 
   return <>{children}</>;
+}
+
+/** The moment between launch and the service answering. */
+function Booting() {
+  return (
+    <div className="flex h-screen items-center justify-center">
+      <div className="flex items-center gap-3 text-sm text-muted">
+        <span className="size-4 animate-spin rounded-full border-2 border-current border-t-transparent opacity-60" />
+        Starting Aegis…
+      </div>
+    </div>
+  );
+}
+
+/** The service is not there, or will not say who is signed in. */
+function ServiceUnavailable({ reason }: { reason: string | null }) {
+  const { refresh } = useService();
+  return (
+    <Centred>
+      <h1 className="text-xl font-semibold tracking-tight">The Aegis service is not responding</h1>
+      <p className="mt-2 text-sm text-muted">
+        The background service holds your session and does the privileged work. Nothing can be
+        signed in to until it answers.
+      </p>
+      {reason && (
+        <p className="mt-4 rounded-md border border-border bg-surface-2 px-3 py-2 font-mono text-xs text-muted">
+          {reason}
+        </p>
+      )}
+      <button
+        type="button"
+        onClick={() => void refresh()}
+        className="mt-6 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90"
+      >
+        Try again
+      </button>
+    </Centred>
+  );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -134,21 +190,91 @@ function AuthScreen() {
 
 function VerifyScreen({ email }: { email: string | null }) {
   const { refresh } = useService();
+  const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // What was last sent, so the auto-submit below fires once per code rather than on every
+  // keystroke that leaves six digits in the box.
+  const tried = useRef<string | null>(null);
+
+  const submit = useCallback(
+    async (value: string) => {
+      if (value.length !== 6 || tried.current === value) return;
+      tried.current = value;
+      setBusy(true);
+      setNote(null);
+      setError(null);
+      try {
+        // The service returns the account as the control plane now sees it, so a success here
+        // unmounts this screen without a second round trip.
+        await service.verifyEmail(value);
+        await refresh();
+      } catch (e) {
+        // Shown verbatim: the server counts down the remaining attempts, and that number is
+        // the most useful thing on this screen.
+        setError(e instanceof Error ? e.message : String(e));
+        setCode("");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [refresh],
+  );
 
   return (
     <Centred>
       <h1 className="text-xl font-semibold tracking-tight">Confirm your email</h1>
       <p className="mt-2 text-sm text-muted">
-        We sent a link to <span className="text-foreground">{email ?? "your address"}</span>. Open
-        it, then come back here. You will not be able to connect until you do.
+        We sent a six digit code to{" "}
+        <span className="text-foreground">{email ?? "your address"}</span>. Enter it below. You
+        will not be able to connect until you do.
       </p>
-      <p className="mt-2 text-xs text-muted">
+
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          void submit(code);
+        }}
+        className="mt-6"
+      >
+        <input
+          // `text` with a numeric keypad rather than `number`: a number input drops leading
+          // zeros and grows a spinner, both wrong for a code.
+          type="text"
+          inputMode="numeric"
+          autoComplete="one-time-code"
+          autoFocus
+          aria-label="Confirmation code"
+          placeholder="000000"
+          value={code}
+          onChange={(e) => {
+            // Digits only, so a pasted "123 456" or "123-456" works as typed.
+            const next = e.target.value.replace(/\D/g, "").slice(0, 6);
+            setCode(next);
+            setError(null);
+            if (next.length === 6) void submit(next);
+          }}
+          className="w-full rounded-md border border-border bg-surface px-3 py-3 text-center font-mono text-2xl tracking-[0.5em] text-foreground placeholder:text-muted/40"
+        />
+
+        <button
+          type="submit"
+          disabled={busy || code.length !== 6}
+          className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+        >
+          {busy && (
+            <span className="size-3.5 animate-spin rounded-full border-2 border-current border-t-transparent opacity-70" />
+          )}
+          {busy ? "Checking…" : "Confirm"}
+        </button>
+      </form>
+
+      <p className="mt-3 text-xs text-muted">
         {/* Said plainly, because "check your spam folder" is the single most useful sentence
             on a page like this and everyone omits it. */}
-        If it has not arrived within a minute or two, check your spam folder.
+        The code is good for 15 minutes. If it has not arrived within a minute or two, check your
+        spam folder.
       </p>
 
       {note && (
@@ -162,25 +288,7 @@ function VerifyScreen({ email }: { email: string | null }) {
         </p>
       )}
 
-      <div className="mt-6 flex flex-wrap gap-2">
-        <button
-          type="button"
-          disabled={busy}
-          onClick={async () => {
-            setBusy(true);
-            setNote(null);
-            setError(null);
-            try {
-              await refresh();
-            } finally {
-              setBusy(false);
-            }
-          }}
-          className="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
-        >
-          {busy ? "Checking…" : "I have confirmed it"}
-        </button>
-
+      <div className="mt-6 flex flex-wrap items-center gap-2">
         <button
           type="button"
           disabled={busy}
@@ -190,7 +298,11 @@ function VerifyScreen({ email }: { email: string | null }) {
             setError(null);
             try {
               await service.resendVerification();
-              setNote("Sent. It should arrive within a minute.");
+              // A fresh code invalidates the old one, so clear the box: leaving the previous
+              // digits there invites a confident wrong attempt.
+              setCode("");
+              tried.current = null;
+              setNote("Sent. A new code should arrive within a minute.");
             } catch (e) {
               setError(e instanceof Error ? e.message : String(e));
             } finally {
@@ -199,7 +311,7 @@ function VerifyScreen({ email }: { email: string | null }) {
           }}
           className="rounded-lg border border-border px-4 py-2 text-sm transition-colors hover:bg-surface-2 disabled:opacity-50"
         >
-          Send it again
+          Send a new code
         </button>
 
         <button

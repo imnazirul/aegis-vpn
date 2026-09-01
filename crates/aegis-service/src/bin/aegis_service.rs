@@ -231,6 +231,7 @@ fn describe(status: &aegis_ipc::ConnectionStatus) -> String {
         S::Connected(info) => {
             format!("connected to {} as {}", info.node_name, info.tunnel_ip)
         }
+        S::Disconnecting => "disconnecting".to_owned(),
         S::Reconnecting { attempt, next_in_secs, reason } => {
             format!("reconnecting (attempt {attempt}, retrying in {next_in_secs}s): {reason}")
         }

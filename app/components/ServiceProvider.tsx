@@ -70,6 +70,16 @@ interface ServiceContextValue {
   logs: LogRecord[];
   forwards: ForwardEntry[];
   account: AccountView;
+  /**
+   * Whether the account above is *known*, as opposed to merely defaulted.
+   *
+   * The difference decides what may be rendered. "Not signed in" and "not asked yet" look
+   * identical in an `AccountView`, and treating the second as the first is how a signed-out
+   * person ends up looking at the connect screen.
+   */
+  accountKnown: boolean;
+  /** Whether the first read of the service has finished, however it went. */
+  ready: boolean;
   /** The most recent action failure, for inline display. */
   actionError: string | null;
   connect: (nodeId?: string | null) => Promise<void>;
@@ -96,7 +106,9 @@ export function ServiceProvider({ children }: { children: React.ReactNode }) {
   const [settings, setSettings] = useState<Setting[]>([]);
   const [logs, setLogs] = useState<LogRecord[]>([]);
   const [forwards, setForwards] = useState<ForwardEntry[]>([]);
-  const [account, setAccount] = useState<AccountView>(SIGNED_OUT);
+  // `null` means "not asked yet", which is not the same as signed out — see `accountKnown`.
+  const [accountState, setAccountState] = useState<AccountView | null>(null);
+  const [ready, setReady] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [mounted, setMounted] = useState(false);
   const alive = useRef(true);
@@ -122,13 +134,17 @@ export function ServiceProvider({ children }: { children: React.ReactNode }) {
       setSettings(cfg);
       setLogs(l);
       setForwards(f);
-      if (a) setAccount(a);
+      if (a) setAccountState(a);
       setLinked(true);
       setLinkError(null);
     } catch (e) {
       if (!alive.current) return;
       setLinked(false);
       setLinkError(e instanceof Error ? e.message : String(e));
+    } finally {
+      // Set however the read went. A service that cannot be reached is an answer too, and the
+      // screen waiting on this needs to stop waiting either way.
+      if (alive.current) setReady(true);
     }
   }, []);
 
@@ -161,7 +177,7 @@ export function ServiceProvider({ children }: { children: React.ReactNode }) {
           setForwards(event.data);
           break;
         case "account_changed":
-          setAccount(event.data);
+          setAccountState(event.data);
           break;
         case "notice":
           setActionError(event.data.text);
@@ -205,7 +221,9 @@ export function ServiceProvider({ children }: { children: React.ReactNode }) {
       settings,
       logs,
       forwards,
-      account,
+      account: accountState ?? SIGNED_OUT,
+      accountKnown: accountState !== null,
+      ready,
       actionError,
       connect: (nodeId = null) => guard(() => service.connect(nodeId)),
       disconnect: () => guard(() => service.disconnect()),
@@ -216,7 +234,7 @@ export function ServiceProvider({ children }: { children: React.ReactNode }) {
         }),
       refresh,
     }),
-    [linked, linkError, status, stats, nodes, settings, logs, forwards, account, actionError, guard, refresh],
+    [linked, linkError, status, stats, nodes, settings, logs, forwards, accountState, ready, actionError, guard, refresh],
   );
 
   // `inDesktopApp()` is false while the page is prerendered at build time and true once it

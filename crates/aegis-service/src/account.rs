@@ -318,6 +318,22 @@ impl AccountClient {
         Ok(())
     }
 
+    /// Submit the confirmation code.
+    ///
+    /// # Errors
+    /// [`AccountError::Refused`] with the control plane's own wording — which counts down the
+    /// remaining attempts, so it is worth showing verbatim.
+    pub fn verify_email(&self, token: &str, code: &str) -> Result<(), AccountError> {
+        #[derive(Deserialize)]
+        struct Ignored {}
+        #[derive(Serialize)]
+        struct Code<'a> {
+            code: &'a str,
+        }
+        let _: Ignored = self.post("/api/auth/verify", Some(token), &Code { code })?;
+        Ok(())
+    }
+
     /// The account, its usage, and whether this device is enrolled.
     ///
     /// # Errors
