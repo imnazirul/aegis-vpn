@@ -85,18 +85,21 @@ jobs:
       - name: Build the frontend
         run: npm run build
 
+      # No APPLE_SIGNING_IDENTITY here, deliberately and with feeling. Setting it to an empty
+      # string does not mean "do not sign" — Tauri sees the variable, decides signing was
+      # asked for, and runs `codesign -s ""`, which fails with "The specified item could not
+      # be found in the keychain". Leaving it unset is what actually skips signing.
+      #
+      # The binaries are still ad-hoc signed by the linker, which is what arm64 macOS requires
+      # to execute them at all. What is missing is a Developer ID signature and notarisation,
+      # so Gatekeeper will warn on first launch and the user has to right-click, Open, and
+      # approve it. That needs an Apple Developer Program membership.
+      #
+      # When there is one: add APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD,
+      # APPLE_SIGNING_IDENTITY, APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID as repository
+      # secrets and pass them here. Tauri signs and notarises with no other change.
       - name: Build the app and package the dmg
         run: npx tauri build --target aarch64-apple-darwin
-        env:
-          # Unsigned. Signing needs a Developer ID certificate from the Apple Developer
-          # Program, and notarisation needs an app-specific password; both are secrets this
-          # repository does not have. Until it does, macOS will refuse the app on first launch
-          # and the user has to right-click → Open and approve it in System Settings.
-          #
-          # To sign: add APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY,
-          # APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID as repository secrets, and Tauri picks
-          # them up here with no change to this file.
-          APPLE_SIGNING_IDENTITY: ""
 
       - name: Collect what was built
         uses: actions/upload-artifact@v4
