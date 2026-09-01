@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
+import { AuthGate } from "./components/AuthGate";
 import { Nav } from "./components/Nav";
 import { ServiceProvider } from "./components/ServiceProvider";
 
@@ -21,10 +22,17 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           screen reads the same state. Nothing below fetches on its own timer.
         */}
         <ServiceProvider>
-          <div className="flex h-screen flex-col">
-            <Nav />
-            <main className="flex-1 overflow-y-auto px-6 py-6">{children}</main>
-          </div>
+          {/*
+            The gate wraps the nav as well as the page. Someone who is not signed in should not
+            see tabs for screens they cannot use — a Ports tab that leads to "sign in first" is
+            worse than no Ports tab.
+          */}
+          <AuthGate>
+            <div className="flex h-screen flex-col">
+              <Nav />
+              <main className="flex-1 overflow-y-auto px-6 py-6">{children}</main>
+            </div>
+          </AuthGate>
         </ServiceProvider>
       </body>
     </html>

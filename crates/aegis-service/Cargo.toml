@@ -15,6 +15,10 @@ aegis-pipe = { path = "../aegis-pipe" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# The account client. Blocking, on the supervisor's own threads: signing in and enrolling a
+# device happen once, and an async runtime for two requests would be all cost and no benefit.
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+
 # macOS gets its virtual interface from the kernel (`dataplane::utun`), so the only thing
 # needed here is the libc surface for sockets and ioctls.
 [target.'cfg(unix)'.dependencies]
@@ -28,6 +32,7 @@ features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",

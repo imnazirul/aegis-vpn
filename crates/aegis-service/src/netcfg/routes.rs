@@ -8,14 +8,14 @@
 #![allow(unsafe_code)] // FFI boundary. Every unsafe block carries a SAFETY note.
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     CreateIpForwardEntry2, DeleteIpForwardEntry2, GetBestRoute2, InitializeIpForwardEntry,
     IP_ADDRESS_PREFIX, MIB_IPFORWARD_ROW2,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
-use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_INET};
+use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
 
 use super::check;
 use super::spec::RouteSpec;
@@ -33,22 +33,41 @@ impl RouteSpec {
 
         row.InterfaceLuid = NET_LUID_LH { Value: self.luid };
         row.DestinationPrefix = IP_ADDRESS_PREFIX {
-            Prefix: sockaddr_v4(self.destination),
+            Prefix: sockaddr(self.destination),
             PrefixLength: self.prefix_len,
         };
-        row.NextHop = sockaddr_v4(self.next_hop.unwrap_or(Ipv4Addr::UNSPECIFIED));
+        // The next hop must be the same family as the destination, or the row is rejected —
+        // an unspecified address of the wrong family is not "on-link", it is malformed.
+        row.NextHop = sockaddr(self.next_hop.unwrap_or_else(|| unspecified_like(self.destination)));
         row.Metric = self.metric;
         // A gateway-less route is on-link; Windows infers that from an unspecified next hop.
         row
     }
 }
 
-fn sockaddr_v4(addr: Ipv4Addr) -> SOCKADDR_INET {
-    // SAFETY: a union that must be zeroed before one arm is written.
+fn sockaddr(addr: IpAddr) -> SOCKADDR_INET {
+    // SAFETY: a union that must be zeroed before one arm is written. Only the arm matching
+    // `si_family` is read afterwards, which is what the family field is for.
     let mut sa: SOCKADDR_INET = unsafe { std::mem::zeroed() };
-    sa.Ipv4.sin_family = AF_INET;
-    sa.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(addr.octets());
+    match addr {
+        IpAddr::V4(v4) => {
+            sa.Ipv4.sin_family = AF_INET;
+            sa.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            sa.Ipv6.sin6_family = AF_INET6;
+            sa.Ipv6.sin6_addr.u.Byte = v6.octets();
+        }
+    }
     sa
+}
+
+/// The all-zeroes address of the same family, which is how Windows spells "on-link".
+const fn unspecified_like(addr: IpAddr) -> IpAddr {
+    match addr {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    }
 }
 
 /// Add a route.
@@ -107,7 +126,7 @@ pub struct BestRoute {
 /// # Errors
 /// The underlying Win32 error if there is no route at all.
 pub fn best_route_to(destination: Ipv4Addr) -> io::Result<BestRoute> {
-    let dest = sockaddr_v4(destination);
+    let dest = sockaddr(IpAddr::V4(destination));
     // SAFETY: a plain C struct; the call fills it in.
     let mut row: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
     // SAFETY: a union; the call fills it in.
@@ -147,9 +166,9 @@ mod tests {
     fn a_route_row_carries_what_we_set() {
         let spec = RouteSpec {
             luid: 0x1234,
-            destination: Ipv4Addr::new(10, 99, 0, 0),
+            destination: IpAddr::V4(Ipv4Addr::new(10, 99, 0, 0)),
             prefix_len: 16,
-            next_hop: Some(Ipv4Addr::new(10, 99, 0, 1)),
+            next_hop: Some(IpAddr::V4(Ipv4Addr::new(10, 99, 0, 1))),
             metric: 5,
         };
         let row = spec.to_row();
@@ -173,7 +192,7 @@ mod tests {
     fn an_on_link_route_has_an_unspecified_next_hop() {
         let spec = RouteSpec {
             luid: 1,
-            destination: Ipv4Addr::new(10, 99, 0, 0),
+            destination: IpAddr::V4(Ipv4Addr::new(10, 99, 0, 0)),
             prefix_len: 16,
             next_hop: None,
             metric: 5,

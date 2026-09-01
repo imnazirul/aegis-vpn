@@ -83,7 +83,20 @@ pub struct Config {
     /// Settings.
     #[serde(default)]
     pub settings: Settings,
+    /// The control plane, e.g. `https://aegis-vnd.vercel.app`.
+    ///
+    /// `None` runs standalone: no accounts, no limits, and the device key is the identity —
+    /// which is what this client did before accounts existed and is still right for a
+    /// single-user deployment.
+    #[serde(default)]
+    pub control_url: Option<String>,
 }
+
+/// The control plane a fresh install talks to.
+///
+/// Overridable per install by editing `control_url` in the config file, and set to `null` to
+/// run without accounts at all.
+pub const DEFAULT_CONTROL_URL: &str = "https://aegis-vnd.vercel.app";
 
 /// The directory holding configuration, the device key and logs.
 #[must_use]
@@ -123,7 +136,14 @@ impl Config {
         let path = config_path();
         if !path.exists() {
             fs::create_dir_all(data_dir())?;
-            let cfg = Self { version: 1, ..Default::default() };
+            let cfg = Self {
+                version: 1,
+                // A fresh install points at the shipped control plane, so accounts work
+                // without anyone hand-editing a JSON file. Clearing it to `null` runs the
+                // client standalone, with the device key as its identity.
+                control_url: Some(DEFAULT_CONTROL_URL.to_owned()),
+                ..Default::default()
+            };
             cfg.save()?;
             return Ok(cfg);
         }
@@ -264,6 +284,18 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_config_points_at_the_control_plane() {
+        // Otherwise a new install shows an Account tab that can never sign in, and the only
+        // fix is hand-editing JSON in ProgramData.
+        assert!(DEFAULT_CONTROL_URL.starts_with("https://"));
+
+        // ...but an existing config without the field still parses, and stays standalone
+        // rather than silently gaining an account system on upgrade.
+        let existing: Config = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert!(existing.control_url.is_none());
+    }
+
+    #[test]
     fn config_roundtrips_through_json() {
         let cfg = Config {
             version: 1,
@@ -276,6 +308,7 @@ mod tests {
                 public_key: "00".repeat(32),
             }],
             settings: Settings { auto_connect: true, ..Default::default() },
+            control_url: Some("https://aegis-vnd.vercel.app".into()),
         };
         let text = serde_json::to_string(&cfg).unwrap();
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), cfg);

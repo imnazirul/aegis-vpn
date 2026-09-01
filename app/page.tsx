@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import { useService } from "./components/ServiceProvider";
 import {
@@ -11,13 +12,40 @@ import {
 } from "@/lib/ipc";
 
 export default function StatusPage() {
-  const { status, stats, linked, linkError, actionError, connect, disconnect } = useService();
+  const { status, stats, linked, linkError, actionError, account, connect, disconnect } =
+    useService();
 
   if (!linked) {
     return <ServiceDown reason={linkError} />;
   }
 
   const connected = status.state === "connected";
+  /*
+   * Why the button is disabled rather than the error explained afterwards.
+   *
+   * A node with accounts enabled answers an unauthorized handshake with silence, so pressing
+   * Connect while signed out produces "no response from the node" and an endless reconnect —
+   * which says nothing about the actual problem. Stopping it here means the one thing the user
+   * has to do is the thing the screen is telling them to do.
+   */
+  const accountBlocker: { text: string; action: string } | null = !account.configured
+    ? null
+    : !account.signed_in
+      ? { text: "Sign in before connecting.", action: "Sign in" }
+      : account.blocked
+        ? {
+            text: account.blocked_reason
+              ? `This account is blocked: ${account.blocked_reason}`
+              : "This account is blocked.",
+            action: "Account",
+          }
+        : !account.enrolled
+          ? {
+              text: "This device is not enrolled on your account, so the server will refuse it.",
+              action: "Account",
+            }
+          : null;
+
   const busy =
     status.state === "handshaking" ||
     status.state === "configuring_network" ||
@@ -34,18 +62,33 @@ export default function StatusPage() {
             <p className="mt-1 text-sm text-muted">{detail(status)}</p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => (connected || busy ? void disconnect() : void connect())}
-            className={`shrink-0 rounded-lg px-5 py-2.5 text-sm font-medium transition-colors ${
-              connected || busy
-                ? "border border-border bg-surface-2 hover:bg-border"
-                : "bg-accent text-white hover:opacity-90"
-            }`}
-          >
-            {connected || busy ? "Disconnect" : "Connect"}
-          </button>
+          {accountBlocker && !connected && !busy ? (
+            <Link
+              href="/account"
+              className="shrink-0 rounded-lg bg-accent px-5 py-2.5 text-sm font-medium text-white transition-opacity hover:opacity-90"
+            >
+              {accountBlocker.action}
+            </Link>
+          ) : (
+            <button
+              type="button"
+              onClick={() => (connected || busy ? void disconnect() : void connect())}
+              className={`shrink-0 rounded-lg px-5 py-2.5 text-sm font-medium transition-colors ${
+                connected || busy
+                  ? "border border-border bg-surface-2 hover:bg-border"
+                  : "bg-accent text-white hover:opacity-90"
+              }`}
+            >
+              {connected || busy ? "Disconnect" : "Connect"}
+            </button>
+          )}
         </div>
+
+        {accountBlocker && !connected && (
+          <p className="mt-4 rounded-md border border-warn/40 bg-warn/10 px-3 py-2 text-sm text-warn">
+            {accountBlocker.text}
+          </p>
+        )}
 
         {actionError && (
           <p className="mt-4 rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">

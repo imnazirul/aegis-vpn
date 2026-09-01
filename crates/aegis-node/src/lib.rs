@@ -15,6 +15,7 @@
 
 #![deny(missing_docs)]
 
+pub mod control;
 pub mod listener;
 pub mod nat;
 pub mod node;

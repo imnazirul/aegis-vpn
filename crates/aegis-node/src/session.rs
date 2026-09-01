@@ -55,6 +55,14 @@ pub struct Session {
     pub last_seen: Instant,
     /// Lifecycle state.
     pub state: SessionState,
+    /// Bytes accepted from this client since the last usage report.
+    ///
+    /// A delta, not a running total: it is reset every time it is reported. The control plane
+    /// adds what it is given, so a node restart losing these counters costs the unreported
+    /// interval rather than corrupting the account's history.
+    pub bytes_up: u64,
+    /// Bytes sent to this client since the last usage report.
+    pub bytes_down: u64,
 }
 
 impl Session {
@@ -103,6 +111,11 @@ impl SessionTable {
             by_device: HashMap::new(),
             next_id: seed | 1, // never zero
         }
+    }
+
+    /// Every live session, mutably — for collecting usage and resetting counters.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Session> {
+        self.by_id.values_mut()
     }
 
     /// Number of live sessions.
@@ -243,6 +256,8 @@ mod tests {
             path: "127.0.0.1:1234".parse().unwrap(),
             last_seen: now,
             state: SessionState::Pending,
+            bytes_up: 0,
+            bytes_down: 0,
         }
     }
 

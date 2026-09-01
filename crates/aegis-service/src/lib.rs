@@ -10,7 +10,10 @@
 
 #![deny(missing_docs)]
 
+pub mod account;
+pub mod accounts;
 pub mod config;
+pub mod credentials;
 pub mod dataplane;
 pub mod forwards;
 pub mod ipc;

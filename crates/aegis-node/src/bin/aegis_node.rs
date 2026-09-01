@@ -16,14 +16,31 @@
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aegis_crypto::identity::{StaticKeypair, StaticSecretKey};
+use aegis_node::control::{
+    Authority, ControlTransport, HttpTransport, SessionEvent, DEFAULT_GRACE, DEFAULT_TTL,
+};
 use aegis_node::listener::Listener;
 use aegis_node::nat::{NatBackend, NatSync, NftBackend, RESYNC_EVERY};
 use aegis_node::node::{Node, NodeConfig};
 use aegis_node::tun::{NullSink, PacketSink};
+
+/// How often the control-plane loop wakes.
+///
+/// Short, because a handshake from a device we know nothing about is dropped and the client
+/// retries within a second or two — this is what has to have fetched the answer by then.
+const CONTROL_TICK: Duration = Duration::from_secs(2);
+
+/// How often usage is reported and live sessions re-checked.
+///
+/// Every fifteenth tick. Reporting more often would spend a request on a few kilobytes;
+/// reporting less often would lose more when the node dies, since anything not yet reported is
+/// never counted.
+const REPORT_EVERY_TICKS: u32 = 15;
 
 /// How often the kernel's NAT state is compared with what the node wants.
 ///
@@ -130,8 +147,41 @@ fn run() -> io::Result<()> {
     }
     cfg.forwarding_traffic_ready = nat.is_some();
 
+    // The control plane. Without one the node runs standalone and the device key *is* the
+    // account — which is what it did before accounts existed, and is still useful for a
+    // single-user deployment.
+    let control_url = value(&args, "--control");
+    let control_token = value(&args, "--control-token")
+        .or_else(|| std::env::var("AEGIS_CONTROL_TOKEN").ok());
+
+    let authority = match (&control_url, &control_token) {
+        (Some(url), Some(token)) => {
+            let transport: Arc<dyn ControlTransport> =
+                Arc::new(HttpTransport::new(url, token));
+            Some(Arc::new(Authority::new(transport, DEFAULT_TTL, DEFAULT_GRACE)))
+        }
+        (Some(_), None) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--control needs a token: set AEGIS_CONTROL_TOKEN or pass --control-token",
+            ))
+        }
+        // A token with no URL is a misconfiguration worth naming rather than ignoring — it
+        // almost certainly means somebody meant to enable accounts and did it half way.
+        (None, Some(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "AEGIS_CONTROL_TOKEN is set but --control is not; accounts would not be enforced",
+            ))
+        }
+        (None, None) => None,
+    };
+
     let public = keys.public;
-    let node = Node::new(cfg.clone(), keys).map_err(io::Error::other)?;
+    let mut node = Node::new(cfg.clone(), keys).map_err(io::Error::other)?;
+    if let Some(authority) = &authority {
+        node.set_authority(Arc::clone(authority));
+    }
     let listener = Listener::bind(node, &listen)?;
 
     println!("aegis-node listening on {}", listener.local_addr()?);
@@ -153,6 +203,10 @@ fn run() -> io::Result<()> {
         cfg.forwarding.allowed_range.start(),
         cfg.forwarding.allowed_range.end()
     );
+    match &control_url {
+        Some(url) => println!("  accounts    enforced via {url}"),
+        None => println!("  accounts    not enforced (standalone: the device key is the account)"),
+    }
     println!("  public key  {}", hex(public.as_bytes()));
     println!();
     println!("  Clients must pin this public key. In production it reaches them inside the");
@@ -202,6 +256,91 @@ fn run() -> io::Result<()> {
                 // tunnel address after we are gone.
                 if let Err(e) = sync.shutdown() {
                     eprintln!("portfwd nat: could not clear rules on shutdown: {e}");
+                }
+            });
+        }
+
+        if let Some(authority) = authority.clone() {
+            let control_node = listener.node();
+            let control_running = listener.running_flag();
+            s.spawn(move || {
+                // Which devices had a session last time round. Diffing this is how session
+                // start and end are noticed without putting an HTTP call anywhere near the
+                // packet path.
+                let mut seen: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+                let mut tick = 0u32;
+
+                while control_running.load(Ordering::Acquire) {
+                    thread::sleep(CONTROL_TICK);
+                    tick = tick.wrapping_add(1);
+
+                    // Devices the datapath asked about and could not answer. Served first and
+                    // every tick, because a client is retrying its handshake right now.
+                    for device in authority.take_wanted() {
+                        authority.refresh(&device);
+                    }
+
+                    let Ok(mut node) = control_node.lock() else { break };
+                    let live: std::collections::HashSet<[u8; 32]> =
+                        node.live_devices().into_iter().collect();
+                    let reports =
+                        if tick % REPORT_EVERY_TICKS == 0 { node.take_usage() } else { Vec::new() };
+                    drop(node);
+
+                    for device in live.difference(&seen) {
+                        let _ = authority.transport().session(
+                            &aegis_node::control::device_hex(device),
+                            SessionEvent::Start,
+                            None,
+                        );
+                    }
+                    for device in seen.difference(&live) {
+                        let _ = authority.transport().session(
+                            &aegis_node::control::device_hex(device),
+                            SessionEvent::End,
+                            None,
+                        );
+                    }
+                    seen = live.clone();
+
+                    if tick % REPORT_EVERY_TICKS != 0 {
+                        continue;
+                    }
+
+                    // Reporting doubles as a re-check: the answer carries a fresh verdict per
+                    // device, so blocking somebody takes effect on the next flush.
+                    if !reports.is_empty() {
+                        match authority.transport().report(&reports) {
+                            Ok(verdicts) => {
+                                for keyed in verdicts {
+                                    if let Some(device) = parse_device(&keyed.public_key) {
+                                        authority.store(device, keyed.decision);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                // The counters were already reset, so this traffic is now lost.
+                                // Reporting it again would risk counting it twice, which is
+                                // worse than losing an interval of it.
+                                eprintln!("usage report failed, {} device(s) not counted: {e}", reports.len());
+                            }
+                        }
+                    }
+
+                    // Devices with no traffic get no verdict from the report, so refresh them.
+                    for device in &live {
+                        if authority.is_stale(device) {
+                            authority.refresh(device);
+                        }
+                    }
+
+                    // Finally, act on it. The decision lives in `Node::enforce` rather than
+                    // here, so it is exercised by the test suite rather than only in production.
+                    if let Ok(mut node) = control_node.lock() {
+                        for (_, reason) in node.enforce(Instant::now()) {
+                            println!("  revoked a session: {reason}");
+                        }
+                    }
                 }
             });
         }
@@ -268,6 +407,12 @@ fn open_sinks(
     }
 }
 
+/// Turn the control plane's hex key back into a device id.
+fn parse_device(hex: &str) -> Option<[u8; 32]> {
+    let bytes = decode_hex(hex)?;
+    bytes.try_into().ok()
+}
+
 fn load_key(path: &str) -> io::Result<StaticKeypair> {
     let raw = std::fs::read_to_string(path)?;
     let bytes = decode_hex(raw.trim()).ok_or_else(|| {
@@ -313,6 +458,8 @@ aegis-node — Aegis VPN edge node
   --public-ip <addr>     public address to show clients for forwarded ports
   --dns <a,b|none>       resolvers advertised to clients (default 10.99.0.53)
   --nat <nft|none>       how forwarded ports are redirected  (default nft)
+  --control <url>        control plane base URL; enables accounts, limits and blocking
+  --control-token <t>    its service token (or set AEGIS_CONTROL_TOKEN)
   -h, --help             this message
 
 The node does not configure addresses, routes or NAT. See docs/04-vpn-server.md §4 for the

@@ -12,9 +12,17 @@ const TABS = [
   { href: "/logs", label: "Logs" },
 ] as const;
 
+/**
+ * Shown only when this build has a control plane.
+ *
+ * A standalone client has nothing to sign in to, and a tab leading to "there is no account
+ * system" is worse than no tab.
+ */
+const ACCOUNT_TAB = { href: "/account", label: "Account" } as const;
+
 export function Nav() {
   const pathname = usePathname();
-  const { status, linked } = useService();
+  const { status, linked, account } = useService();
 
   return (
     <header className="flex shrink-0 items-center gap-1 border-b border-border bg-surface px-4">
@@ -24,7 +32,7 @@ export function Nav() {
       </div>
 
       <nav className="flex items-center gap-1">
-        {TABS.map((tab) => {
+        {[...TABS, ...(account.configured ? [ACCOUNT_TAB] : [])].map((tab) => {
           const active = pathname === tab.href;
           return (
             <Link
@@ -45,6 +53,13 @@ export function Nav() {
       <div className="ml-auto flex items-center gap-2 py-3 text-xs text-muted">
         <StatusDot linked={linked} state={status.state} />
         <span>{linked ? shortLabel(status.state) : "service not running"}</span>
+        {/* Said in words: a signed-out client cannot connect, and that should be visible from
+            every screen rather than only on the account page. */}
+        {account.configured && !account.signed_in && (
+          <Link href="/account" className="rounded border border-warn/40 px-1.5 py-0.5 text-warn">
+            signed out
+          </Link>
+        )}
       </div>
     </header>
   );

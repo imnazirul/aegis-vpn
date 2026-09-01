@@ -30,6 +30,7 @@ use aegis_ipc::{
 };
 use aegis_proto::MAX_INNER_LEN;
 
+use crate::accounts::Accounts;
 use crate::config::{decode_hex, encode_hex, Config, NodeEntry, Settings};
 use crate::forwards::{ForwardStore, ForwardView, LocalTarget};
 use crate::relay::{RelayHealth, RelayManager};
@@ -145,6 +146,8 @@ struct Shared {
     control: Mutex<Option<Arc<ControlHandle>>>,
     counters: Counters,
     device_public: StaticPublicKey,
+    /// The account this machine is signed in to, if the build has a control plane.
+    accounts: Accounts,
 }
 
 impl Shared {
@@ -170,6 +173,61 @@ impl Shared {
             logs.push_back(record.clone());
         }
         self.emit(Event::Log(record));
+    }
+
+    /// Why this machine may not connect, if it may not.
+    ///
+    /// `None` means go ahead. Everything here is a state the user can act on, and each returns
+    /// the sentence that says how.
+    ///
+    /// Deliberately fails **open** when the control plane cannot be reached: a VPN that stops
+    /// working because a web service is down is worse than one that briefly lets a
+    /// since-blocked account connect — and the node re-checks every minute anyway, so it will
+    /// end that session itself. What is refused here is only what we positively know.
+    fn account_blocker(&self) -> Option<String> {
+        let accounts = &self.accounts;
+        let view = accounts.view();
+        if !view.configured {
+            return None;
+        }
+
+        if !accounts.has_token() {
+            return Some(
+                "Sign in on the Account tab before connecting. Your account decides how much \
+                 bandwidth you have and which devices may use it."
+                    .to_owned(),
+            );
+        }
+
+        // Best effort. A network failure leaves the previous view in place rather than
+        // replacing it with an error, which is what makes this fail open.
+        let _ = accounts.refresh();
+        let view = accounts.view();
+
+        if view.signed_in && !view.email_verified {
+            return Some(
+                "Confirm your email address before connecting. Check your inbox for the link,                  or ask for a new one."
+                    .to_owned(),
+            );
+        }
+        if view.blocked {
+            return Some(view.blocked_reason.map_or_else(
+                || "This account is blocked.".to_owned(),
+                |why| format!("This account is blocked: {why}"),
+            ));
+        }
+        if view.signed_in && !view.enrolled {
+            return Some(
+                "This device is not enrolled on your account, so the server will refuse it. \
+                 That usually means the account has reached its device limit — remove another \
+                 device, or ask for the limit to be raised."
+                    .to_owned(),
+            );
+        }
+        if !view.signed_in {
+            return Some("Your session has expired. Sign in again on the Account tab.".to_owned());
+        }
+        None
     }
 
     /// Whether a tunnel is carrying traffic right now.
@@ -296,6 +354,7 @@ impl Supervisor {
         let config = Config::load_or_create()?;
         let device = crate::config::load_or_create_device_key()?;
         let auto_connect = config.settings.auto_connect;
+        let control_url = config.control_url.clone();
 
         let shared = Arc::new(Shared {
             status: Mutex::new(ConnectionStatus::Disconnected),
@@ -312,6 +371,7 @@ impl Supervisor {
             control: Mutex::new(None),
             counters: Counters::default(),
             device_public: device.public,
+            accounts: Accounts::new(control_url.as_deref(), encode_hex(device.public.as_bytes())),
         });
 
         let (tx, rx) = mpsc::channel();
@@ -423,6 +483,22 @@ impl Supervisor {
             Request::GetDeviceKey => {
                 Response::DeviceKey(encode_hex(self.shared.device_public.as_bytes()))
             }
+            Request::GetAccount => Response::Account(Box::new(self.account_state())),
+            Request::SignUp { email, password } => self.sign_up(&email, &password),
+            Request::SignIn { email, password } => self.sign_in(&email, &password),
+            Request::ResendVerification => match self.shared.accounts.resend_verification() {
+                Ok(()) => {
+                    self.shared.log(Severity::Info, "account", "confirmation email requested");
+                    Response::Ok
+                }
+                Err(e) => Response::Error { code: e.code().to_owned(), message: e.to_string() },
+            },
+            Request::SignOut => {
+                let view = self.shared.accounts.sign_out();
+                self.shared.log(Severity::Info, "account", "signed out");
+                self.shared.emit(Event::AccountChanged(Box::new(view.clone())));
+                Response::Account(Box::new(view))
+            }
             Request::ListForwards => Response::Forwards(self.forward_entries()),
             Request::CreateForward {
                 public_port,
@@ -471,6 +547,49 @@ impl Supervisor {
         drop(cfg);
         self.shared.log(Severity::Info, "settings", format!("changed {setting:?}"));
         Response::Ok
+    }
+
+    /// The account, refreshed from the control plane when there is a session to refresh.
+    ///
+    /// A failed refresh returns the last known view with the error attached rather than an
+    /// error response: the account screen should still show what it knew a minute ago, with a
+    /// note, instead of going blank because a request timed out.
+    fn account_state(&self) -> aegis_ipc::AccountView {
+        let accounts = &self.shared.accounts;
+        if accounts.has_token() {
+            let _ = accounts.refresh();
+        }
+        accounts.view()
+    }
+
+    fn sign_up(&self, email: &str, password: &str) -> Response {
+        match self.shared.accounts.sign_up(email, password, Some(&local_timezone())) {
+            Ok(view) => self.signed_in(view),
+            Err(e) => Response::Error { code: e.code().to_owned(), message: e.to_string() },
+        }
+    }
+
+    fn sign_in(&self, email: &str, password: &str) -> Response {
+        match self.shared.accounts.sign_in(email, password) {
+            Ok(view) => self.signed_in(view),
+            Err(e) => Response::Error { code: e.code().to_owned(), message: e.to_string() },
+        }
+    }
+
+    fn signed_in(&self, view: aegis_ipc::AccountView) -> Response {
+        self.shared.log(
+            Severity::Info,
+            "account",
+            match (&view.email, view.enrolled) {
+                (Some(email), true) => format!("signed in as {email}; this device is enrolled"),
+                (Some(email), false) => {
+                    format!("signed in as {email}, but this device is not enrolled")
+                }
+                (None, _) => "signed in".to_owned(),
+            },
+        );
+        self.shared.emit(Event::AccountChanged(Box::new(view.clone())));
+        Response::Account(Box::new(view))
     }
 
     /// The merged view of forwarded ports, as the UI shows them.
@@ -664,16 +783,37 @@ fn apply_network(
         format!("pinned {node_ip} to the physical interface"),
     );
 
-    journal.apply(SysMutation::route(RouteSpec {
+    journal.apply(SysMutation::route(RouteSpec::on_link(
         luid,
-        destination: params.gateway_v4,
-        prefix_len: 32,
-        next_hop: None,
-        metric: METRIC,
-    }))?;
+        std::net::IpAddr::V4(params.gateway_v4),
+        32,
+        METRIC,
+    )))?;
 
     for route in RouteSpec::default_split(luid, params.gateway_v4, METRIC) {
         journal.apply(SysMutation::route(route))?;
+    }
+
+    /*
+     * Close the IPv6 path.
+     *
+     * We carry IPv4 only, and Windows prefers IPv6 for any host that has both — so without this
+     * a dual-stack machine sends much of its traffic straight out of the physical NIC while the
+     * UI says "connected". Pointing both halves of the IPv6 space at the tunnel, which has no
+     * IPv6 address, drops it instead.
+     *
+     * Not fatal if it fails. A machine with IPv6 disabled entirely has nothing to route, and
+     * turning that into a failed connection would break IPv4 for the sake of a leak that cannot
+     * happen there.
+     */
+    for route in RouteSpec::blackhole_v6(luid, METRIC) {
+        if let Err(e) = journal.apply(SysMutation::route(route)) {
+            shared.log(
+                Severity::Warning,
+                "netcfg",
+                format!("could not close the IPv6 path ({e}); IPv6 traffic may bypass the tunnel"),
+            );
+        }
     }
 
     let servers: Vec<std::net::IpAddr> =
@@ -804,6 +944,16 @@ fn to_entry(view: &ForwardView) -> aegis_ipc::ForwardEntry {
     }
 }
 
+/// This machine's timezone as an IANA name, for the account's quota periods.
+///
+/// Windows reports a zone in its own naming ("Bangladesh Standard Time"), which the control
+/// plane cannot use. Rather than ship a mapping table, the client sends nothing when it cannot
+/// produce an IANA name and the server keeps its default — an admin can set the right one, and
+/// a wrong-by-default zone would silently shift somebody's reset time.
+fn local_timezone() -> String {
+    std::env::var("TZ").unwrap_or_default()
+}
+
 fn node_info(n: &NodeEntry) -> NodeInfo {
     NodeInfo {
         id: n.id.clone(),
@@ -855,6 +1005,20 @@ fn worker_loop(
         }
 
         let Some(selection) = want.clone() else { continue };
+
+        // Refuse before dialling, not after. A node with accounts enabled answers an
+        // unauthorized handshake with silence — deliberately, since a reply would tell an
+        // attacker which guess was closest — so the client cannot tell "you are not signed in"
+        // from "the server is down". It reads as an endless reconnect, which is the least
+        // useful thing this could possibly say.
+        if let Some(reason) = shared.account_blocker() {
+            shared.log(Severity::Warning, "account", &reason);
+            shared.set_status(ConnectionStatus::Failed { reason });
+            // Not retried: none of these fix themselves with time.
+            want = None;
+            attempt = 0;
+            continue;
+        }
 
         let Some(entry) = resolve_node(shared, selection.as_deref()) else {
             shared.set_status(ConnectionStatus::Failed {

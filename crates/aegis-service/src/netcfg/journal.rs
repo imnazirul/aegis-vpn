@@ -29,11 +29,11 @@ pub enum SysMutation {
         /// Interface LUID.
         luid: u64,
         /// Destination network.
-        destination: Ipv4Addr,
+        destination: IpAddr,
         /// Prefix length.
         prefix_len: u8,
         /// Gateway, if any.
-        next_hop: Option<Ipv4Addr>,
+        next_hop: Option<IpAddr>,
         /// Metric.
         metric: u32,
     },
@@ -338,9 +338,9 @@ mod tests {
     fn a_route_round_trips_through_its_mutation() {
         let spec = RouteSpec {
             luid: 9,
-            destination: Ipv4Addr::new(10, 99, 0, 0),
+            destination: IpAddr::V4(Ipv4Addr::new(10, 99, 0, 0)),
             prefix_len: 16,
-            next_hop: Some(Ipv4Addr::new(10, 99, 0, 1)),
+            next_hop: Some(IpAddr::V4(Ipv4Addr::new(10, 99, 0, 1))),
             metric: 7,
         };
         assert_eq!(SysMutation::route(spec).as_route(), Some(spec));
@@ -381,7 +381,7 @@ mod tests {
 
         let onlink = SysMutation::route(RouteSpec {
             luid: 1,
-            destination: Ipv4Addr::new(10, 99, 0, 0),
+            destination: IpAddr::V4(Ipv4Addr::new(10, 99, 0, 0)),
             prefix_len: 16,
             next_hop: None,
             metric: 5,

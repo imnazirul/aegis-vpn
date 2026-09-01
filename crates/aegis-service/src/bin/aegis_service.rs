@@ -150,6 +150,15 @@ fn run() -> io::Result<()> {
                             );
                         }
                     }
+                    aegis_ipc::Event::AccountChanged(account) => {
+                        println!(
+                            "  account: {}",
+                            match (&account.email, account.signed_in) {
+                                (Some(email), true) => format!("signed in as {email}"),
+                                _ => "signed out".to_owned(),
+                            }
+                        );
+                    }
                     // One line per second of throughput would drown the log; the UI shows it.
                     aegis_ipc::Event::Stats(_) => {}
                 }

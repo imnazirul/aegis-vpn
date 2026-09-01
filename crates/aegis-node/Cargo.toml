@@ -11,10 +11,17 @@ aegis-proto = { path = "../aegis-proto" }
 aegis-crypto = { path = "../aegis-crypto" }
 aegis-control = { path = "../aegis-control" }
 
-# No async runtime. The datapath is a tight blocking loop per worker over an SO_REUSEPORT
-# socket (docs/04-vpn-server.md §3) — that is the shape the kernel wants, and an async task
-# per packet would only add scheduling overhead. Tokio arrives with the control-plane client
-# and the port-forward relay in Phase 7, where the work really is concurrent I/O.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# A blocking HTTP client, on its own thread, rather than an async runtime.
+#
+# The datapath is a tight blocking loop per worker over an SO_REUSEPORT socket
+# (docs/04-vpn-server.md §3) — that is the shape the kernel wants, and an async task per packet
+# would only add scheduling overhead. The control plane is spoken to once per handshake and
+# once every thirty seconds, which is not concurrency worth an executor for. Pulling in Tokio
+# to make one request a minute would have been the tail wagging the dog.
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

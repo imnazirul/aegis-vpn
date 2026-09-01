@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aegis_ipc::{Message, Request, Response, PIPE_NAME};
 use aegis_pipe::{PipeEnd, PipeHandle};
@@ -24,6 +24,20 @@ use tauri::{AppHandle, Emitter};
 
 /// How long a request waits for the service before giving up.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// How long to wait before trying the pipe again, by consecutive failure count.
+///
+/// # Why this exists
+///
+/// Without it, a link that connects and then immediately drops is a hot loop: connect, emit
+/// "link up", the UI refreshes, the request kills the connection, reconnect. Each turn pushes
+/// events at the webview, and the webview's message queue is not unbounded — it fills, and
+/// every subsequent post fails with "not enough quota".
+///
+/// The case that produced it was a version mismatch: a UI sending a request the running service
+/// could not decode, which the service answers by closing the pipe. That is a reasonable thing
+/// for the service to do, and it must still not be able to melt the client.
+const BACKOFF_MS: [u64; 6] = [0, 250, 500, 1_000, 2_500, 5_000];
 
 /// The Tauri event name every service event is forwarded under.
 pub const EVENT_CHANNEL: &str = "aegis://event";
@@ -49,6 +63,14 @@ pub struct ServiceClient {
     /// Whether a development auto-start has already been attempted, so a service that refuses
     /// to come up is not spawned again on every request.
     autostart_tried: AtomicBool,
+    /// Consecutive failures, for the reconnect backoff.
+    failures: AtomicU64,
+    /// Nothing is attempted before this instant.
+    cooldown_until: Mutex<Option<Instant>>,
+    /// The last link state pushed to the UI, so a reconnect that changes nothing is not an
+    /// event. Without this the UI refreshes on every reconnect, which is what turned a
+    /// reconnect loop into an event storm.
+    link_reported: Mutex<Option<bool>>,
 }
 
 impl ServiceClient {
@@ -60,6 +82,9 @@ impl ServiceClient {
             connection: Mutex::new(None),
             next_id: AtomicU64::new(1),
             autostart_tried: AtomicBool::new(false),
+            failures: AtomicU64::new(0),
+            cooldown_until: Mutex::new(None),
+            link_reported: Mutex::new(None),
         }
     }
 
@@ -109,9 +134,15 @@ impl ServiceClient {
         }
 
         match rx.recv_timeout(REQUEST_TIMEOUT) {
-            Ok(response) => Ok(response),
+            Ok(response) => {
+                // A completed round trip is the only real proof the link works. Connecting is
+                // not: a version mismatch connects perfectly and then closes the pipe.
+                self.note_success();
+                Ok(response)
+            }
             Err(_) => {
                 conn.pending.lock().ok().and_then(|mut p| p.remove(&id));
+                self.note_failure();
                 Err("the service did not respond".to_owned())
             }
         }
@@ -124,6 +155,13 @@ impl ServiceClient {
             if conn.alive.load(Ordering::Acquire) {
                 return Ok(Arc::clone(conn));
             }
+        }
+
+        // Refuse immediately while backing off, rather than opening the pipe again. This is
+        // what turns a persistent fault into "the service is not responding" instead of a loop
+        // that floods the UI with link events.
+        if self.cooling_down() {
+            return Err("the Aegis service is not responding".to_owned());
         }
 
         let mut opened = PipeHandle::connect_client(PIPE_NAME);
@@ -161,6 +199,7 @@ impl ServiceClient {
         }
 
         let handle = Arc::new(opened.map_err(|e| {
+            self.note_failure();
             if e.kind() == io::ErrorKind::NotFound {
                 "the Aegis service is not running".to_owned()
             } else {
@@ -190,9 +229,46 @@ impl ServiceClient {
             alive,
         });
 
-        let _ = self.app.emit(LINK_CHANNEL, true);
         *slot = Some(Arc::clone(&conn));
         Ok(conn)
+    }
+
+    /// Note that the link failed, and hold off for a while.
+    fn note_failure(&self) {
+        let n = self.failures.fetch_add(1, Ordering::AcqRel) as usize;
+        let wait = BACKOFF_MS[n.min(BACKOFF_MS.len() - 1)];
+        if let Ok(mut until) = self.cooldown_until.lock() {
+            *until = Some(Instant::now() + Duration::from_millis(wait));
+        }
+        self.report_link(false);
+    }
+
+    /// Note that the link is working.
+    fn note_success(&self) {
+        self.failures.store(0, Ordering::Release);
+        if let Ok(mut until) = self.cooldown_until.lock() {
+            *until = None;
+        }
+        self.report_link(true);
+    }
+
+    /// Whether we are still waiting out a previous failure.
+    fn cooling_down(&self) -> bool {
+        self.cooldown_until
+            .lock()
+            .ok()
+            .and_then(|u| *u)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Tell the UI the link changed — but only when it actually changed.
+    fn report_link(&self, up: bool) {
+        let Ok(mut last) = self.link_reported.lock() else { return };
+        if *last == Some(up) {
+            return;
+        }
+        *last = Some(up);
+        let _ = self.app.emit(LINK_CHANNEL, up);
     }
 
     fn drop_connection(&self) {
@@ -230,7 +306,6 @@ fn spawn_reader(
         }
         alive.store(false, Ordering::Release);
         drop(handle);
-        let _ = app.emit(LINK_CHANNEL, false);
     });
 }
 
@@ -292,7 +367,7 @@ fn elevated_install(exe: &std::path::Path) -> io::Result<()> {
             file.as_ptr(),
             args.as_ptr(),
             std::ptr::null(),
-            SW_HIDE as i32,
+            SW_HIDE,
         )
     };
 

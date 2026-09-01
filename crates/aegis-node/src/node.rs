@@ -6,6 +6,7 @@
 //! socket loop, an `io_uring` loop, or a test harness without changing.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aegis_crypto::aead::{cpu_has_aes_hardware, AeadAlgorithm};
@@ -17,6 +18,7 @@ use aegis_proto::inner::InnerPacket;
 use aegis_proto::version::{negotiate, FeatureBits, ProtoVersion};
 use aegis_proto::{ClientHello, Flags, Header, PacketType, ServerHello, HEADER_LEN};
 
+use crate::control::{Authority, UsageReport, Verdict};
 use crate::nat::NatRule;
 use crate::pool::{Ipv4Pool, PoolError};
 use crate::portfwd::{ForwardPolicy, ForwardRegistry};
@@ -47,6 +49,15 @@ pub enum DropReason {
     AtCapacity,
     /// No protocol version in common.
     VersionMismatch,
+    /// The control plane says this device may not connect — blocked, out of quota, or not
+    /// enrolled to any account.
+    NotAuthorized,
+    /// Nothing is known about this device yet and a lookup has been started.
+    ///
+    /// Distinct from [`DropReason::NotAuthorized`] because it is not a refusal: the client's
+    /// next attempt, a second or two later, will find a warm cache. Counting the two together
+    /// would make a healthy first connection look like an attack.
+    AuthorityPending,
 }
 
 /// What the caller should do with the contents of `out`.
@@ -148,6 +159,12 @@ pub struct NodeStats {
     pub refused_capacity: u64,
     /// Sessions that moved to a new peer address.
     pub path_migrations: u64,
+    /// Handshakes the control plane refused.
+    pub refused_unauthorized: u64,
+    /// Handshakes dropped while waiting for a first answer about that device.
+    pub pending_authorization: u64,
+    /// Sessions torn down because their authorization was withdrawn.
+    pub revoked: u64,
 }
 
 /// An edge node.
@@ -161,6 +178,9 @@ pub struct Node {
     pool: Ipv4Pool,
     forwards: ForwardRegistry,
     stats: NodeStats,
+    /// Who may connect. `None` runs the node standalone, with the device key as the account —
+    /// which is what it did before accounts existed, and what `--no-control` still does.
+    authority: Option<Arc<Authority>>,
 }
 
 impl Node {
@@ -185,6 +205,7 @@ impl Node {
             pool,
             forwards,
             stats: NodeStats::default(),
+            authority: None,
         })
     }
 
@@ -255,7 +276,7 @@ impl Node {
         out: &mut Vec<u8>,
         now: Instant,
     ) -> Outcome {
-        let Self { cfg, keys, mac1_key, has_aes_hw, sessions, pool, stats, .. } = self;
+        let Self { cfg, keys, mac1_key, has_aes_hw, sessions, pool, stats, authority, .. } = self;
 
         // ── the cheap pre-filter, before any asymmetric work ─────────────────────────────
         if datagram.len() < HEADER_LEN + MAC_LEN {
@@ -284,6 +305,30 @@ impl Node {
             return Outcome::Drop(DropReason::HandshakeFailed);
         };
         let device = *device_key.as_bytes();
+
+        // ── authorization ─────────────────────────────────────────────────────────────────
+        //
+        // Placed here on purpose: after Noise has proved the device holds this key, and before
+        // an address is taken from the pool or a session id is allocated. A refused handshake
+        // must cost us nothing that a successful one would have consumed, or refusing becomes
+        // its own denial of service.
+        if let Some(authority) = authority.as_ref() {
+            match authority.verdict(&device, false) {
+                Verdict::Allow => {}
+                Verdict::Deny { .. } => {
+                    stats.refused_unauthorized += 1;
+                    return Outcome::Drop(DropReason::NotAuthorized);
+                }
+                Verdict::Unknown => {
+                    // Fail closed, but leave a note. The lookup happens on another thread and
+                    // the client's own handshake retry — a second or so later — finds the
+                    // answer waiting.
+                    authority.request(device);
+                    stats.pending_authorization += 1;
+                    return Outcome::Drop(DropReason::AuthorityPending);
+                }
+            }
+        }
 
         // ── negotiation ───────────────────────────────────────────────────────────────────
         let client_versions: Vec<ProtoVersion> =
@@ -362,6 +407,8 @@ impl Node {
             // Pending until the first authenticated data packet: the node sends nothing
             // unsolicited to an address that has not proven it can receive.
             state: SessionState::Pending,
+            bytes_up: 0,
+            bytes_down: 0,
         });
 
         stats.handshakes_ok += 1;
@@ -420,6 +467,7 @@ impl Node {
                     return Outcome::Drop(DropReason::SpoofedSource);
                 }
                 out.extend_from_slice(plaintext);
+                session.bytes_up += plaintext.len() as u64;
                 stats.rx_forwarded += 1;
                 Outcome::DeliverInner { session: opened_header.session_id }
             }
@@ -476,6 +524,7 @@ impl Node {
         out.resize(TransportSession::wire_len(inner.len()), 0);
         let n = session.transport.seal(PacketType::Data, inner, out).ok()?;
         out.truncate(n);
+        session.bytes_down += inner.len() as u64;
         self.stats.tx_sealed += 1;
         Some(session.path)
     }
@@ -521,6 +570,83 @@ impl Node {
     /// a client must never show it as open while the datapath that would carry it is broken.
     pub fn set_forwarding_ready(&mut self, ready: bool) {
         self.forwards.set_traffic_ready(ready);
+    }
+
+    /// Attach a control plane. Called once, before the listener starts.
+    pub fn set_authority(&mut self, authority: Arc<Authority>) {
+        self.authority = Some(authority);
+    }
+
+    /// The control plane, if there is one.
+    #[must_use]
+    pub fn authority(&self) -> Option<&Arc<Authority>> {
+        self.authority.as_ref()
+    }
+
+    /// Every device with traffic to report, resetting the counters as it goes.
+    ///
+    /// Taking and resetting in one step is what makes a report a *delta*. If it merely read the
+    /// counters, a failed request would be reported again next time and the traffic counted
+    /// twice — and double-counting somebody's bandwidth is worse than losing a little of it.
+    pub fn take_usage(&mut self) -> Vec<UsageReport> {
+        let mut out = Vec::new();
+        for session in self.sessions.iter_mut() {
+            if session.bytes_up == 0 && session.bytes_down == 0 {
+                continue;
+            }
+            out.push(UsageReport {
+                public_key: crate::control::device_hex(&session.device),
+                bytes_up: std::mem::take(&mut session.bytes_up),
+                bytes_down: std::mem::take(&mut session.bytes_down),
+            });
+        }
+        out
+    }
+
+    /// Drop the session belonging to `device`, if it has one.
+    ///
+    /// Returns whether anything was there. Used when authorization is withdrawn mid-session:
+    /// blocking somebody has to end the tunnel they are already using, not merely stop the next
+    /// one.
+    pub fn revoke(&mut self, device: &crate::pool::DeviceId, now: Instant) -> bool {
+        let Some(id) = self.sessions.get_by_device(device).map(|s| s.id) else { return false };
+        self.sessions.remove(id);
+        self.pool.release(device, now);
+        self.stats.revoked += 1;
+        true
+    }
+
+    /// Drop every live session the control plane no longer allows.
+    ///
+    /// Returns what was revoked and why, for the log. This is the step that makes blocking
+    /// somebody mean something for a tunnel that is *already running* — without it, a block
+    /// would only stop the next handshake, and a connected client could keep going for as long
+    /// as it liked.
+    ///
+    /// Sessions are judged as established, so a control plane that is merely unreachable does
+    /// not tear down the platform; see `control::Authority`.
+    pub fn enforce(&mut self, now: Instant) -> Vec<(crate::pool::DeviceId, String)> {
+        let Some(authority) = self.authority.clone() else { return Vec::new() };
+
+        let doomed: Vec<(crate::pool::DeviceId, String)> = self
+            .sessions
+            .iter_mut()
+            .filter_map(|s| match authority.verdict(&s.device, true) {
+                Verdict::Deny { reason, .. } => Some((s.device, reason)),
+                Verdict::Allow | Verdict::Unknown => None,
+            })
+            .collect();
+
+        for (device, _) in &doomed {
+            self.revoke(device, now);
+        }
+        doomed
+    }
+
+    /// The devices with a live session, for the periodic authorization refresh.
+    #[must_use]
+    pub fn live_devices(&mut self) -> Vec<crate::pool::DeviceId> {
+        self.sessions.iter_mut().map(|s| s.device).collect()
     }
 
     /// Expire quiet sessions and return their addresses to quarantine.

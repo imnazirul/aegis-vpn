@@ -7,6 +7,7 @@ import {
   onLinkChange,
   onServiceEvent,
   service,
+  type AccountView,
   type ConnectionStatus,
   type ForwardEntry,
   type LogRecord,
@@ -14,6 +15,28 @@ import {
   type Setting,
   type StatsSnapshot,
 } from "@/lib/ipc";
+
+/**
+ * What the account looks like before the service has been asked.
+ *
+ * `configured: false` so a build with no control plane never flashes a sign-in box that could
+ * not work, and so the nav does not offer an Account tab that leads nowhere.
+ */
+const SIGNED_OUT: AccountView = {
+  configured: false,
+  signed_in: false,
+  email: null,
+  email_verified: false,
+  blocked: false,
+  blocked_reason: null,
+  enrolled: false,
+  device_limit: 0,
+  daily: null,
+  weekly: null,
+  monthly: null,
+  last_error: null,
+};
+
 
 /**
  * The single source of truth for the UI.
@@ -46,6 +69,7 @@ interface ServiceContextValue {
   settings: Setting[];
   logs: LogRecord[];
   forwards: ForwardEntry[];
+  account: AccountView;
   /** The most recent action failure, for inline display. */
   actionError: string | null;
   connect: (nodeId?: string | null) => Promise<void>;
@@ -72,19 +96,24 @@ export function ServiceProvider({ children }: { children: React.ReactNode }) {
   const [settings, setSettings] = useState<Setting[]>([]);
   const [logs, setLogs] = useState<LogRecord[]>([]);
   const [forwards, setForwards] = useState<ForwardEntry[]>([]);
+  const [account, setAccount] = useState<AccountView>(SIGNED_OUT);
   const [actionError, setActionError] = useState<string | null>(null);
   const [mounted, setMounted] = useState(false);
   const alive = useRef(true);
 
   const refresh = useCallback(async () => {
     try {
-      const [s, st, n, cfg, l, f] = await Promise.all([
+      const [s, st, n, cfg, l, f, a] = await Promise.all([
         service.status(),
         service.stats(),
         service.nodes(),
         service.settings(),
         service.logs(200),
         service.forwards(),
+        // Reads the account through the service, which refreshes it from the control plane.
+        // Failing that call must not take the whole refresh down with it — a network blip
+        // should not blank the status screen — so it falls back to the last known state.
+        service.account().catch(() => null),
       ]);
       if (!alive.current) return;
       setStatus(s);
@@ -93,6 +122,7 @@ export function ServiceProvider({ children }: { children: React.ReactNode }) {
       setSettings(cfg);
       setLogs(l);
       setForwards(f);
+      if (a) setAccount(a);
       setLinked(true);
       setLinkError(null);
     } catch (e) {
@@ -129,6 +159,9 @@ export function ServiceProvider({ children }: { children: React.ReactNode }) {
           break;
         case "forwards_changed":
           setForwards(event.data);
+          break;
+        case "account_changed":
+          setAccount(event.data);
           break;
         case "notice":
           setActionError(event.data.text);
@@ -172,6 +205,7 @@ export function ServiceProvider({ children }: { children: React.ReactNode }) {
       settings,
       logs,
       forwards,
+      account,
       actionError,
       connect: (nodeId = null) => guard(() => service.connect(nodeId)),
       disconnect: () => guard(() => service.disconnect()),
@@ -182,7 +216,7 @@ export function ServiceProvider({ children }: { children: React.ReactNode }) {
         }),
       refresh,
     }),
-    [linked, linkError, status, stats, nodes, settings, logs, forwards, actionError, guard, refresh],
+    [linked, linkError, status, stats, nodes, settings, logs, forwards, account, actionError, guard, refresh],
   );
 
   // `inDesktopApp()` is false while the page is prerendered at build time and true once it

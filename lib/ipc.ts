@@ -100,6 +100,41 @@ export interface ForwardEntry {
   explanation: string;
 }
 
+/** One quota period. */
+export interface PeriodView {
+  bytes: number;
+  /** `null` means unlimited, which is not the same as zero. */
+  limit_bytes: number | null;
+  exceeded: boolean;
+  /** RFC 3339, in the user's own timezone. */
+  resets_at: string;
+}
+
+/**
+ * The account, or the absence of one.
+ *
+ * One shape for every state the screen can be in. `configured: false` means this build has no
+ * account service at all — the device key is the identity — and the account screen should not
+ * be offered.
+ */
+export interface AccountView {
+  configured: boolean;
+  signed_in: boolean;
+  email: string | null;
+  /** An unconfirmed account can sign in, but the server will refuse it a tunnel. */
+  email_verified: boolean;
+  blocked: boolean;
+  blocked_reason: string | null;
+  /** Whether *this machine's* key is enrolled. Separate from `signed_in`: signing in on a
+   *  machine whose account is already full succeeds and leaves this false. */
+  enrolled: boolean;
+  device_limit: number;
+  daily: PeriodView | null;
+  weekly: PeriodView | null;
+  monthly: PeriodView | null;
+  last_error: string | null;
+}
+
 export type Setting =
   | { name: "auto_connect"; value: boolean }
   | { name: "kill_switch"; value: boolean }
@@ -116,6 +151,11 @@ export type Request =
   | { op: "get_settings" }
   | { op: "get_logs"; max: number }
   | { op: "get_device_key" }
+  | { op: "get_account" }
+  | { op: "sign_up"; email: string; password: string }
+  | { op: "sign_in"; email: string; password: string }
+  | { op: "sign_out" }
+  | { op: "resend_verification" }
   | { op: "list_forwards" }
   | {
       op: "create_forward";
@@ -144,6 +184,7 @@ export type Response =
   | { kind: "settings"; data: Setting[] }
   | { kind: "logs"; data: LogRecord[] }
   | { kind: "device_key"; data: string }
+  | { kind: "account"; data: AccountView }
   | { kind: "forwards"; data: ForwardEntry[] }
   | { kind: "error"; data: { code: string; message: string } };
 
@@ -152,6 +193,7 @@ export type ServiceEvent =
   | { event: "stats"; data: StatsSnapshot }
   | { event: "log"; data: LogRecord }
   | { event: "forwards_changed"; data: ForwardEntry[] }
+  | { event: "account_changed"; data: AccountView }
   | { event: "notice"; data: { severity: Severity; text: string } };
 
 /** Thrown when the service refuses a request or cannot be reached. */
@@ -226,6 +268,26 @@ export const service = {
 
   async setSetting(setting: Setting): Promise<void> {
     await call({ op: "set_setting", setting }, "ok");
+  },
+
+  async account(): Promise<AccountView> {
+    return (await call({ op: "get_account" }, "account")).data;
+  },
+
+  async signUp(email: string, password: string): Promise<AccountView> {
+    return (await call({ op: "sign_up", email, password }, "account")).data;
+  },
+
+  async signIn(email: string, password: string): Promise<AccountView> {
+    return (await call({ op: "sign_in", email, password }, "account")).data;
+  },
+
+  async signOut(): Promise<AccountView> {
+    return (await call({ op: "sign_out" }, "account")).data;
+  },
+
+  async resendVerification(): Promise<void> {
+    await call({ op: "resend_verification" }, "ok");
   },
 
   async logs(max = 200): Promise<LogRecord[]> {

@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use aegis_crypto::identity::StaticKeypair;
+use aegis_node::control::{Authority, ControlTransport, Decision, FakeTransport};
 use aegis_node::listener::Listener;
 use aegis_node::node::{Node, NodeConfig};
 use aegis_node::tun::PacketSink;
@@ -67,9 +68,17 @@ struct Harness {
 
 impl Harness {
     fn start(cfg: NodeConfig) -> Self {
+        Self::start_with(cfg, None)
+    }
+
+    /// A node that answers to a control plane.
+    fn start_with(cfg: NodeConfig, authority: Option<Arc<Authority>>) -> Self {
         let keys = StaticKeypair::generate().unwrap();
         let node_public = keys.public;
-        let node = Node::new(cfg, keys).unwrap();
+        let mut node = Node::new(cfg, keys).unwrap();
+        if let Some(authority) = authority {
+            node.set_authority(authority);
+        }
         let listener = Arc::new(Listener::bind(node, "127.0.0.1:0").unwrap());
         let node_addr = listener.local_addr().unwrap();
 
@@ -576,4 +585,183 @@ fn a_device_cannot_reserve_a_port_another_device_holds() {
     assert_eq!(rules[0].client_v4, mine, "the port still belongs to the device that took it");
 
     h.stop();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// Accounts
+//
+// The node authenticates a device key; the control plane says whose it is and whether that
+// account may connect. These drive both halves against a real handshake, with the control plane
+// replaced by a scripted transport so the failure cases — blocked, out of quota, unreachable —
+// are reachable without a database.
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn with_control() -> (Arc<FakeTransport>, Arc<Authority>) {
+    let fake = Arc::new(FakeTransport::default());
+    let authority = Arc::new(Authority::new(
+        Arc::clone(&fake) as Arc<dyn ControlTransport>,
+        Duration::from_secs(60),
+        Duration::from_secs(300),
+    ));
+    (fake, authority)
+}
+
+#[test]
+fn a_device_the_control_plane_refuses_cannot_connect() {
+    // The whole point of accounts. Holding a valid device key is no longer enough.
+    let (fake, authority) = with_control();
+    let h = Harness::start_with(NodeConfig::default(), Some(Arc::clone(&authority)));
+
+    let device = StaticKeypair::generate().unwrap();
+    fake.set(&hex(device.public.as_bytes()), false, "blocked");
+    authority.refresh(device.public.as_bytes());
+
+    let refused = h.connect(device, None);
+    assert!(refused.is_err(), "a blocked account must not get a tunnel");
+
+    thread::sleep(Duration::from_millis(100));
+    // The client retries a handshake several times before giving up, so each attempt is
+    // counted. What matters is that none of them succeeded.
+    assert!(h.stats().refused_unauthorized >= 1);
+    assert_eq!(h.stats().handshakes_ok, 0, "and nothing was allocated for it");
+
+    h.stop();
+}
+
+#[test]
+fn a_device_it_allows_connects_normally() {
+    let (fake, authority) = with_control();
+    let h = Harness::start_with(NodeConfig::default(), Some(Arc::clone(&authority)));
+
+    let device = StaticKeypair::generate().unwrap();
+    fake.set(&hex(device.public.as_bytes()), true, "");
+    authority.refresh(device.public.as_bytes());
+
+    let tunnel = h.connect(device, None).expect("an allowed account connects");
+    assert_eq!(tunnel.params().assigned_v4, Ipv4Addr::new(10, 99, 1, 0));
+    h.stop();
+}
+
+#[test]
+fn an_unknown_device_fails_closed_and_the_retry_succeeds() {
+    // Nothing cached must never read as "probably fine". The first attempt is dropped and a
+    // lookup queued; by the time the client retries — which it does anyway — the answer is
+    // waiting. That is what keeps an HTTP request off the packet path without making the first
+    // connection fail outright.
+    let (fake, authority) = with_control();
+    let h = Harness::start_with(NodeConfig::default(), Some(Arc::clone(&authority)));
+
+    let device = StaticKeypair::generate().unwrap();
+    fake.set(&hex(device.public.as_bytes()), true, "");
+
+    let first = h.connect(device.clone(), None);
+    assert!(first.is_err(), "nothing is known about this device yet");
+    thread::sleep(Duration::from_millis(100));
+    assert!(h.stats().pending_authorization >= 1);
+    assert_eq!(h.stats().refused_unauthorized, 0, "pending is not a refusal");
+
+    // What the node's background loop does: serve the queued lookups. Several handshake
+    // attempts produced one queue entry, which is the deduplication doing its job — otherwise
+    // a client retrying every second would have us open a connection every second.
+    let wanted = authority.take_wanted();
+    assert_eq!(wanted.len(), 1, "retries collapse into a single lookup");
+    for d in wanted {
+        authority.refresh(&d);
+    }
+
+    h.connect(device, None).expect("the retry finds a warm cache");
+    h.stop();
+}
+
+#[test]
+fn blocking_an_account_ends_the_tunnel_it_is_already_using() {
+    // Blocking that only stopped the *next* handshake would let a connected client keep going
+    // for as long as it liked, which is not blocking.
+    let (fake, authority) = with_control();
+    let h = Harness::start_with(NodeConfig::default(), Some(Arc::clone(&authority)));
+
+    let device = StaticKeypair::generate().unwrap();
+    let key = hex(device.public.as_bytes());
+    fake.set(&key, true, "");
+    authority.refresh(device.public.as_bytes());
+
+    let mut tunnel = h.connect(device, None).expect("connects");
+    let mine = tunnel.params().assigned_v4;
+    tunnel.send_inner(&ipv4(mine, Ipv4Addr::new(1, 1, 1, 1), b"before")).unwrap();
+    assert!(h.forwarded.recv_timeout(Duration::from_secs(5)).is_ok());
+
+    let node = h.listener.node();
+    assert_eq!(node.lock().unwrap().session_count(), 1);
+
+    // The control plane changes its mind, and the node re-reads it.
+    authority.store(*device_id(&key), Decision { allowed: false, reason: Some("blocked".into()), message: None, user_id: None });
+
+    let revoked = node.lock().unwrap().enforce(Instant::now());
+    assert_eq!(revoked.len(), 1);
+    assert_eq!(revoked[0].1, "blocked");
+    assert_eq!(node.lock().unwrap().session_count(), 0, "the session is gone");
+
+    // And the tunnel really is dead: the node has no session for that address any more.
+    tunnel.send_inner(&ipv4(mine, Ipv4Addr::new(1, 1, 1, 1), b"after")).unwrap();
+    assert!(
+        h.forwarded.recv_timeout(Duration::from_millis(600)).is_err(),
+        "traffic after a revocation must not be carried"
+    );
+
+    h.stop();
+}
+
+#[test]
+fn usage_is_reported_as_a_delta_and_the_counters_reset() {
+    // The control plane adds what it is given. Reporting a running total would double-count
+    // every interval; reporting the same delta twice would do the same.
+    let (fake, authority) = with_control();
+    let h = Harness::start_with(NodeConfig::default(), Some(Arc::clone(&authority)));
+
+    let device = StaticKeypair::generate().unwrap();
+    fake.set(&hex(device.public.as_bytes()), true, "");
+    authority.refresh(device.public.as_bytes());
+
+    let mut tunnel = h.connect(device, None).expect("connects");
+    let mine = tunnel.params().assigned_v4;
+
+    let packet = ipv4(mine, Ipv4Addr::new(1, 1, 1, 1), b"0123456789");
+    tunnel.send_inner(&packet).unwrap();
+    h.forwarded.recv_timeout(Duration::from_secs(5)).expect("forwarded");
+
+    let node = h.listener.node();
+    let first = node.lock().unwrap().take_usage();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].bytes_up, packet.len() as u64, "exactly the inner packet");
+
+    let second = node.lock().unwrap().take_usage();
+    assert!(second.is_empty(), "taking it resets the counters, so nothing is counted twice");
+
+    h.stop();
+}
+
+#[test]
+fn a_node_with_no_control_plane_still_works() {
+    // Standalone: the device key is the account. This is what a single-user deployment does,
+    // and it must not have quietly become dependent on a web service.
+    let h = Harness::start(NodeConfig::default());
+    let tunnel = h.connect(StaticKeypair::generate().unwrap(), None).expect("connects");
+    assert_eq!(tunnel.params().assigned_v4, Ipv4Addr::new(10, 99, 1, 0));
+
+    let node = h.listener.node();
+    assert!(node.lock().unwrap().enforce(Instant::now()).is_empty(), "nothing to enforce");
+    h.stop();
+}
+
+/// The device id behind a hex key, for tests that hold the hex form.
+fn device_id(hex_key: &str) -> Box<[u8; 32]> {
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex_key[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    Box::new(out)
 }

@@ -219,6 +219,61 @@ pub enum Setting {
     PreferredNode(Option<String>),
 }
 
+/// One quota period, as the UI shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeriodView {
+    /// Bytes consumed, both directions together.
+    pub bytes: u64,
+    /// `None` means unlimited — which is not the same as zero.
+    pub limit_bytes: Option<u64>,
+    /// Whether the limit has been reached.
+    pub exceeded: bool,
+    /// When it rolls over, RFC 3339, in the user's own timezone.
+    pub resets_at: String,
+}
+
+/// The signed-in account, or the absence of one.
+///
+/// One type for every state the account screen can be in, because the alternative — an
+/// `Option<Account>` plus separate flags — lets the UI render combinations that cannot happen,
+/// like "signed in" with no email.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountView {
+    /// Whether this client has an account service at all.
+    ///
+    /// `false` means the build is standalone: the device key is the account, there is nothing
+    /// to sign in to, and the UI should not offer it.
+    pub configured: bool,
+    /// Whether a session token is held.
+    pub signed_in: bool,
+    /// The address signed in with.
+    pub email: Option<String>,
+    /// Whether the email address has been confirmed.
+    ///
+    /// An unconfirmed account can sign in — so the app can say "check your inbox" and offer to
+    /// resend — but the node will refuse it, so it cannot connect.
+    pub email_verified: bool,
+    /// Whether an administrator has blocked the account.
+    pub blocked: bool,
+    /// Why, when the server said.
+    pub blocked_reason: Option<String>,
+    /// Whether *this machine's* key is enrolled against the account.
+    ///
+    /// Separate from `signed_in`, because they fail differently: signing in on a machine whose
+    /// account is already at its device limit succeeds and leaves this `false`.
+    pub enrolled: bool,
+    /// How many devices the account allows.
+    pub device_limit: u32,
+    /// Today's usage.
+    pub daily: Option<PeriodView>,
+    /// This week's.
+    pub weekly: Option<PeriodView>,
+    /// This month's.
+    pub monthly: Option<PeriodView>,
+    /// The last thing that went wrong, if anything, for the UI to show.
+    pub last_error: Option<String>,
+}
+
 /// Everything the UI can ask for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -250,6 +305,27 @@ pub enum Request {
     },
     /// This device's public key, so it can be enrolled with a node.
     GetDeviceKey,
+    /// The signed-in account and its usage.
+    GetAccount,
+    /// Create an account and sign in.
+    SignUp {
+        /// Email address.
+        email: String,
+        /// Password. Sent over the local pipe and forwarded to the control plane over TLS;
+        /// never written to disk and never logged.
+        password: String,
+    },
+    /// Sign in to an existing account.
+    SignIn {
+        /// Email address.
+        email: String,
+        /// Password.
+        password: String,
+    },
+    /// Sign out, forgetting the stored token.
+    SignOut,
+    /// Ask the control plane to send another confirmation email.
+    ResendVerification,
     /// The forwarded ports this device holds.
     ListForwards,
     /// Reserve a public port. `public_port` of `None` lets the server choose.
@@ -310,6 +386,8 @@ pub enum Response {
     Logs(Vec<LogRecord>),
     /// A hex-encoded public key.
     DeviceKey(String),
+    /// The signed-in account and its usage.
+    Account(Box<AccountView>),
     /// The forwarded ports this device holds.
     Forwards(Vec<ForwardEntry>),
     /// The request was refused or failed.
@@ -335,6 +413,8 @@ pub enum Event {
     Log(LogRecord),
     /// The set of forwarded ports, or one of their states, changed.
     ForwardsChanged(Vec<ForwardEntry>),
+    /// The account, its usage, or its blocked state changed.
+    AccountChanged(Box<AccountView>),
     /// Something the user should be told.
     Notice {
         /// Severity.
@@ -557,6 +637,62 @@ mod tests {
             Request::GetSettings,
             Request::GetLogs { max: 100 },
             Request::GetDeviceKey,
+            Request::GetAccount,
+            Request::SignUp { email: "a@example.com".into(), password: "a passphrase".into() },
+            Request::SignIn { email: "a@example.com".into(), password: "a passphrase".into() },
+            Request::SignOut,
+            Request::ResendVerification,
+        ];
+
+        let period = PeriodView {
+            bytes: 1_073_741_824,
+            limit_bytes: Some(5_368_709_120),
+            exceeded: false,
+            resets_at: "2026-03-11T18:00:00.000Z".into(),
+        };
+        let accounts = vec![
+            // Not configured: a standalone build, where there is nothing to sign in to.
+            AccountView::default(),
+            // Signed in, everything healthy.
+            AccountView {
+                configured: true,
+                signed_in: true,
+                email: Some("a@example.com".into()),
+                email_verified: true,
+                enrolled: true,
+                device_limit: 1,
+                daily: Some(period.clone()),
+                weekly: Some(PeriodView { limit_bytes: None, ..period.clone() }),
+                monthly: Some(period.clone()),
+                ..Default::default()
+            },
+            // Signed in but blocked, and signed in but not enrolled — the two states that a
+            // single `Option<Account>` would have made unrepresentable.
+            // Signed in, but the address is not confirmed: allowed to sign in, refused a tunnel.
+            AccountView {
+                configured: true,
+                signed_in: true,
+                email: Some("a@example.com".into()),
+                email_verified: false,
+                ..Default::default()
+            },
+            AccountView {
+                configured: true,
+                signed_in: true,
+                email: Some("a@example.com".into()),
+                email_verified: true,
+                blocked: true,
+                blocked_reason: Some("abuse".into()),
+                ..Default::default()
+            },
+            AccountView {
+                configured: true,
+                signed_in: true,
+                email: Some("a@example.com".into()),
+                enrolled: false,
+                last_error: Some("this account allows 1 device".into()),
+                ..Default::default()
+            },
         ];
 
         let mut responses = vec![
@@ -570,6 +706,7 @@ mod tests {
             Response::DeviceKey("ab".repeat(32)),
             Response::Error { code: "unknown_node".into(), message: "no such node".into() },
         ];
+        responses.extend(accounts.iter().cloned().map(|a| Response::Account(Box::new(a))));
         responses.extend(statuses.iter().cloned().map(Response::Status));
 
         let mut events: Vec<Event> = statuses.into_iter().map(Event::StatusChanged).collect();
@@ -578,6 +715,7 @@ mod tests {
         for severity in [Severity::Info, Severity::Warning, Severity::Error] {
             events.push(Event::Notice { severity, text: "something happened".into() });
         }
+        events.extend(accounts.into_iter().map(|a| Event::AccountChanged(Box::new(a))));
 
         let mut out = Vec::new();
         for (i, body) in requests.into_iter().enumerate() {
