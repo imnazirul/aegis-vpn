@@ -210,9 +210,17 @@ pub fn serve(supervisor: &Arc<Supervisor>, stop: &Arc<AtomicBool>) -> io::Result
     let sddl = "";
 
     let live = Arc::new(AtomicUsize::new(0));
+    let mut announced = false;
 
     while !stop.load(Ordering::Acquire) {
         let pipe = PipeHandle::create_server_instance(PIPE_NAME, sddl)?;
+        if !announced {
+            // After the first instance, because that is the call that actually creates the
+            // endpoint. If the UI cannot reach the service, this line is the first thing worth
+            // looking at — it says exactly what to check the permissions of.
+            announced = true;
+            supervisor.log_listening(&aegis_pipe::endpoint(PIPE_NAME));
+        }
         if pipe.accept().is_err() {
             continue;
         }

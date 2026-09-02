@@ -106,7 +106,14 @@ pub fn data_dir() -> PathBuf {
         std::env::var_os("ProgramData")
             .map_or_else(|| PathBuf::from(r"C:\ProgramData\Aegis"), |p| PathBuf::from(p).join("Aegis"))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // Where a macOS daemon's own state belongs, and where `launchd::install` already puts
+        // the binary. `/var/lib` is a Linux convention that does not exist here.
+        std::env::var_os("AEGIS_DATA_DIR")
+            .map_or_else(|| PathBuf::from("/Library/Application Support/Aegis"), PathBuf::from)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         std::env::var_os("AEGIS_DATA_DIR")
             .map_or_else(|| PathBuf::from("/var/lib/aegis"), PathBuf::from)
@@ -135,7 +142,7 @@ impl Config {
     pub fn load_or_create() -> io::Result<Self> {
         let path = config_path();
         if !path.exists() {
-            fs::create_dir_all(data_dir())?;
+            ensure_data_dir()?;
             let cfg = Self {
                 version: 1,
                 // A fresh install points at the shipped control plane, so accounts work
@@ -164,7 +171,7 @@ impl Config {
     /// # Errors
     /// I/O failures.
     pub fn save(&self) -> io::Result<()> {
-        fs::create_dir_all(data_dir())?;
+        ensure_data_dir()?;
         let path = config_path();
         let tmp = path.with_extension("json.tmp");
         let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
@@ -189,11 +196,51 @@ impl Config {
     }
 }
 
+/// Create the data directory, readable only by the account the service runs as.
+///
+/// The directory holds `device.key`, which is this machine's identity to the node. A key any
+/// local user can read is a key any local user can connect with, so the mode is not incidental.
+///
+/// Unix only: on Windows the directory inherits the `ProgramData` ACL, and tightening that is a
+/// separate change with its own failure modes.
+fn ensure_data_dir() -> io::Result<()> {
+    fs::create_dir_all(data_dir())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(data_dir(), fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Write a file that only the service may read.
+#[cfg(unix)]
+fn write_private(path: &std::path::Path, contents: &str) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::io::Write;
+
+    // The mode is given to `open`, not applied afterwards: creating the file world-readable and
+    // then narrowing it leaves a window in which the key is exposed.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(contents.as_bytes())
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &std::path::Path, contents: &str) -> io::Result<()> {
+    fs::write(path, contents)
+}
+
 /// Load the device identity, generating one on first run.
 ///
 /// **Phase 9 replaces this** with a non-exportable TPM key via `NCryptCreatePersistedKey`
-/// (`docs/06-authentication.md` §4). Until then the secret is a file, protected only by the
-/// directory ACL — adequate for development, not for release.
+/// (`docs/06-authentication.md` §4). Until then the secret is a file: `0600` inside a `0700`
+/// directory on Unix, and protected by the `ProgramData` ACL on Windows. That keeps other local
+/// accounts out; it does not survive an attacker who is already root.
 ///
 /// # Errors
 /// I/O failures, or a key file that is not 32 bytes of hex.
@@ -208,9 +255,9 @@ pub fn load_or_create_device_key() -> io::Result<StaticKeypair> {
         return StaticKeypair::from_secret(secret).map_err(io::Error::other);
     }
 
-    fs::create_dir_all(data_dir())?;
+    ensure_data_dir()?;
     let keys = StaticKeypair::generate().map_err(io::Error::other)?;
-    fs::write(&path, encode_hex(keys.secret.expose()))?;
+    write_private(&path, &encode_hex(keys.secret.expose()))?;
     Ok(keys)
 }
 

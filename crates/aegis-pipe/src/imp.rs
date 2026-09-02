@@ -286,6 +286,15 @@ impl PipeHandle {
     }
 }
 
+/// Where the control channel lives, in words, for the log.
+///
+/// A pipe is already named by the string the caller passed; the Unix build turns it into a
+/// filesystem path, and the callers should not have to know which they are on.
+#[must_use]
+pub fn endpoint(name: &str) -> String {
+    name.to_owned()
+}
+
 impl Drop for PipeHandle {
     fn drop(&mut self) {
         // SAFETY: an owned handle. Disconnecting a client handle is a harmless no-op.

@@ -23,101 +23,32 @@
 //! [`Read`]/[`Write`] — but because each one has its own `OVERLAPPED`, they no longer serialize
 //! against each other. A reader thread and a writer thread each hold their own `PipeEnd` over
 //! the same underlying handle.
+//!
+//! # macOS
+//!
+//! A Unix socket carries a blocked read and a concurrent write with no special flag, so the
+//! reason this crate exists does not apply there — but the shape it settled on still has to,
+//! because everything above is written against it. `imp_unix` provides the same API over a
+//! Unix domain socket in `/var/run/aegis`, where the socket's ownership and mode take the place
+//! of the Windows DACL.
 
 #![deny(missing_docs)]
-#![allow(unsafe_code)] // Win32 pipe API
-
-#[cfg(not(windows))]
-use std::io::{self, Read, Write};
+#![allow(unsafe_code)] // Win32 pipe API on Windows, raw descriptors on Unix
 
 #[cfg(windows)]
 mod imp;
 
+#[cfg(unix)]
+mod imp_unix;
+
 #[cfg(windows)]
-pub use imp::{PipeEnd, PipeHandle};
+pub use imp::{endpoint, PipeEnd, PipeHandle};
 
-/// Not available off Windows.
-#[cfg(not(windows))]
-#[derive(Debug)]
-pub struct PipeHandle;
+// The two implementations have nothing in common below the API, but the API is exactly the
+// same — `create_server_instance`, `accept`, `end`, `client_process_id`, and a `drop` that
+// disconnects. Keeping the public surfaces identical is deliberate: a method that exists on
+// one platform only turns every build for the other into a compile error found by CI rather
+// than here.
+#[cfg(unix)]
+pub use imp_unix::{endpoint, PipeEnd, PipeHandle};
 
-/// Nothing to release — but the Windows type closes its handle here, and callers use
-/// `drop(pipe)` to mean "disconnect this client".
-///
-/// Matching that shape is the stub's whole job. Without it, a `drop` that is meaningful on
-/// Windows becomes a no-op everywhere else, and the compiler rightly refuses code that reads
-/// as if it does something.
-#[cfg(not(windows))]
-impl Drop for PipeHandle {
-    fn drop(&mut self) {}
-}
-
-#[cfg(not(windows))]
-impl PipeHandle {
-    /// Always fails.
-    ///
-    /// # Errors
-    /// Always.
-    pub fn create_server_instance(_name: &str, _sddl: &str) -> io::Result<Self> {
-        Err(unsupported())
-    }
-
-    /// Always fails.
-    ///
-    /// # Errors
-    /// Always.
-    pub fn connect_client(_name: &str) -> io::Result<Self> {
-        Err(unsupported())
-    }
-
-    /// Always fails.
-    ///
-    /// # Errors
-    /// Always.
-    pub fn accept(&self) -> io::Result<()> {
-        Err(unsupported())
-    }
-
-    /// Always fails.
-    ///
-    /// # Errors
-    /// Always.
-    pub fn end(&self) -> io::Result<PipeEnd> {
-        Err(unsupported())
-    }
-
-    /// Always fails.
-    ///
-    /// # Errors
-    /// Always.
-    pub fn client_process_id(&self) -> io::Result<u32> {
-        Err(unsupported())
-    }
-}
-
-/// Not available off Windows.
-#[cfg(not(windows))]
-#[derive(Debug)]
-pub struct PipeEnd;
-
-#[cfg(not(windows))]
-impl Read for PipeEnd {
-    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-        Err(unsupported())
-    }
-}
-
-#[cfg(not(windows))]
-impl Write for PipeEnd {
-    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-        Err(unsupported())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-fn unsupported() -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, "named pipes are a Windows facility")
-}

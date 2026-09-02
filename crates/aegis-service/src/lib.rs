@@ -26,3 +26,12 @@ pub mod relay;
 /// Windows Service Control Manager integration.
 #[cfg(windows)]
 pub mod scm;
+
+/// launchd integration, under the same name.
+///
+/// The two modules have the same public surface on purpose, so everything above them — the
+/// binary's `--install`, `--uninstall` and `--status`, and the service entry point — is written
+/// once rather than twice. What differs is entirely inside.
+#[cfg(target_os = "macos")]
+#[path = "launchd.rs"]
+pub mod scm;

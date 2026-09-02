@@ -38,8 +38,35 @@ pub fn store(token: &str) -> io::Result<()> {
     // Written to a temporary file and renamed, so a crash mid-write cannot leave a truncated
     // blob that fails to decrypt and silently signs the user out.
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, sealed)?;
+    write_sealed(&tmp, &sealed)?;
     fs::rename(&tmp, &path)
+}
+
+/// Write the blob so only the service account can read it.
+///
+/// Off Windows this file is a bearer token in the clear, so the mode is the only thing
+/// protecting it — and it is set at `open` rather than afterwards, because creating the file
+/// readable and then narrowing it leaves a window in which the token is exposed. The directory
+/// is already `0700`; this is the second lock on the same door.
+#[cfg(unix)]
+fn write_sealed(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)
+}
+
+/// On Windows the blob is DPAPI-sealed and the directory ACL applies, so a plain write is
+/// enough.
+#[cfg(not(unix))]
+fn write_sealed(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    fs::write(path, bytes)
 }
 
 /// The stored token, or `None` if there is none.

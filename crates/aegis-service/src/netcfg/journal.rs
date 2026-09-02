@@ -60,6 +60,32 @@ pub enum SysMutation {
         /// Resolvers the rule points every namespace at.
         servers: Vec<IpAddr>,
     },
+    /// A point-to-point address on the tunnel interface (macOS).
+    ///
+    /// Separate from [`SysMutation::Address`] because utun is point to point: it takes a peer
+    /// address rather than a prefix length, and giving it one of the other's shape would only
+    /// hide that.
+    PointToPoint {
+        /// Interface index.
+        luid: u64,
+        /// Our address inside the tunnel.
+        addr: Ipv4Addr,
+        /// The tunnel gateway, which is this interface's peer.
+        peer: Ipv4Addr,
+    },
+    /// Resolvers set on a macOS network service, with what was configured before.
+    ///
+    /// macOS resolves names using the DNS of the *network service* carrying traffic, not of the
+    /// tunnel interface, so this is a change to the user's visible system settings. `previous`
+    /// is what makes putting it back exact rather than approximate.
+    MacosDns {
+        /// The service name as `networksetup` knows it, such as "Wi-Fi".
+        service: String,
+        /// What we set.
+        servers: Vec<IpAddr>,
+        /// What was there before. Empty means "none configured", which is DHCP's answer.
+        previous: Vec<String>,
+    },
     /// A policy value we changed, with whatever was there before.
     PolicyDword {
         /// Registry key, under HKLM.
@@ -111,6 +137,8 @@ impl SysMutation {
             },
             Self::Address { addr, prefix_len, .. } => format!("address {addr}/{prefix_len}"),
             Self::InterfaceDns { servers, .. } => format!("dns {servers:?}"),
+            Self::PointToPoint { addr, peer, .. } => format!("address {addr} peer {peer}"),
+            Self::MacosDns { service, servers, .. } => format!("dns {servers:?} on {service}"),
             Self::NrptRule { name, .. } => format!("nrpt rule {name}"),
             Self::PolicyDword { key, value, .. } => format!("policy {key}\\{value}"),
         }
@@ -239,6 +267,15 @@ fn do_apply(mutation: SysMutation) -> io::Result<SysMutation> {
         SysMutation::NrptRule { name, servers } => {
             super::dns::add_nrpt_rule(name, servers)?;
         }
+        // Recorded by a macOS run. A journal is only ever replayed by the platform that wrote
+        // it, so reaching this means the file was carried between machines — worth saying so
+        // rather than silently doing nothing.
+        SysMutation::PointToPoint { .. } | SysMutation::MacosDns { .. } => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this journal entry was written on macOS",
+            ))
+        }
         SysMutation::PolicyDword { key, value, set_to, .. } => {
             // Read-then-write, keeping what was there: this is machine-wide policy an
             // administrator may have set deliberately, so putting it back exactly is the
@@ -271,15 +308,75 @@ fn do_undo(mutation: &SysMutation) -> io::Result<()> {
         SysMutation::PolicyDword { key, value, previous, .. } => {
             super::dns::restore_policy_dword(key, value, *previous)
         }
+        // As above: not ours to undo.
+        SysMutation::PointToPoint { .. } | SysMutation::MacosDns { .. } => Ok(()),
     }
 }
 
-#[cfg(not(windows))]
-fn do_apply(_mutation: SysMutation) -> io::Result<SysMutation> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "network configuration is Windows-only"))
+#[cfg(target_os = "macos")]
+fn do_apply(mutation: SysMutation) -> io::Result<SysMutation> {
+    use super::macos;
+
+    match &mutation {
+        SysMutation::Route { .. } => {
+            macos::add_route(mutation.as_route().expect("route variant"))?;
+        }
+        SysMutation::PointToPoint { luid, addr, peer } => {
+            macos::assign_ipv4(*luid, *addr, *peer)?;
+        }
+        SysMutation::MacosDns { service, servers, .. } => {
+            // Like `PolicyDword` on Windows, this only learns what it needs for the undo while
+            // being applied: the resolvers that were there a moment ago.
+            let previous = macos::set_service_dns(service, servers)?;
+            return Ok(SysMutation::MacosDns {
+                service: service.clone(),
+                servers: servers.clone(),
+                previous,
+            });
+        }
+        // Windows shapes. A journal is only replayed by the platform that wrote it.
+        SysMutation::Address { .. }
+        | SysMutation::InterfaceDns { .. }
+        | SysMutation::NrptRule { .. }
+        | SysMutation::PolicyDword { .. } => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this journal entry was written on Windows",
+            ))
+        }
+    }
+    Ok(mutation)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn do_undo(mutation: &SysMutation) -> io::Result<()> {
+    use super::macos;
+
+    match mutation {
+        SysMutation::Route { .. } => {
+            macos::delete_route(mutation.as_route().expect("route variant"))
+        }
+        // The interface is destroyed on teardown, which takes its addresses with it.
+        SysMutation::PointToPoint { .. } => Ok(()),
+        SysMutation::MacosDns { service, previous, .. } => {
+            macos::restore_service_dns(service, previous)
+        }
+        SysMutation::Address { .. }
+        | SysMutation::InterfaceDns { .. }
+        | SysMutation::NrptRule { .. }
+        | SysMutation::PolicyDword { .. } => Ok(()),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn do_apply(_mutation: SysMutation) -> io::Result<SysMutation> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "network configuration is implemented on Windows and macOS",
+    ))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn do_undo(_mutation: &SysMutation) -> io::Result<()> {
     Ok(())
 }

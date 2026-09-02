@@ -17,6 +17,9 @@ pub mod dns;
 #[cfg(windows)]
 pub mod routes;
 
+#[cfg(target_os = "macos")]
+pub mod macos;
+
 #[cfg(windows)]
 mod windows;
 

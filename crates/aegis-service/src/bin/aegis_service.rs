@@ -22,10 +22,11 @@ use aegis_service::config::{config_path, Config};
 use aegis_service::supervisor::{DeviceFactory, Supervisor};
 
 fn main() {
-    // Started by the Service Control Manager rather than by a person. This has to be the very
-    // first thing: Windows expects the dispatcher within about 30 seconds of process start,
-    // and a service that prints to a console it does not have will panic on the first line.
-    #[cfg(windows)]
+    // Started by the service manager rather than by a person. This has to be the very first
+    // thing: Windows expects the dispatcher within about 30 seconds of process start, and a
+    // service that prints to a console it does not have will panic on the first line. launchd
+    // is less demanding, but the path is the same one.
+    #[cfg(any(windows, target_os = "macos"))]
     if std::env::args().any(|a| a == aegis_service::scm::SERVICE_ARG) {
         if let Err(e) = aegis_service::scm::run(service_body) {
             eprintln!("aegis-service: {e}");
@@ -40,11 +41,11 @@ fn main() {
     }
 }
 
-/// What the service does once Windows has been told it is running.
+/// What the service does once the system has been told it is running.
 ///
 /// Silent by design: there is no console to print to. Everything worth saying goes to the
 /// supervisor's log, which the app shows.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn service_body(stop: &Arc<AtomicBool>) -> io::Result<()> {
     serve(true, stop, |_| {})
 }
@@ -55,7 +56,7 @@ fn run() -> io::Result<()> {
         print_usage();
         return Ok(());
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         use aegis_service::scm;
 
@@ -65,8 +66,16 @@ fn run() -> io::Result<()> {
             println!("Installed and started {}.", scm::DISPLAY_NAME);
             println!("  binary  {}", exe.display());
             println!();
-            println!("It now starts with Windows and runs as LocalSystem, so the app no longer");
-            println!("needs to be run as Administrator. Remove it with --uninstall.");
+            #[cfg(windows)]
+            {
+                println!("It now starts with Windows and runs as LocalSystem, so the app no");
+                println!("longer needs to be run as Administrator. Remove it with --uninstall.");
+            }
+            #[cfg(target_os = "macos")]
+            {
+                println!("It now starts with the machine and runs as root, so the app itself");
+                println!("never needs privilege. Remove it with --uninstall.");
+            }
             return Ok(());
         }
         if args.iter().any(|a| a == "--uninstall") {

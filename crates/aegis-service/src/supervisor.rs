@@ -718,6 +718,14 @@ impl Supervisor {
         Response::Forwards(entries)
     }
 
+    /// Record where the control channel is listening.
+    ///
+    /// The first thing to check when the UI cannot reach the service, so it is said once, at
+    /// startup, rather than left to be inferred.
+    pub fn log_listening(&self, endpoint: &str) {
+        self.shared.log(Severity::Info, "ipc", format!("listening on {endpoint}"));
+    }
+
     /// Record which process opened the control pipe.
     ///
     /// Identification, not authentication — see the note in [`crate::ipc`]. Logging it means an
@@ -852,7 +860,107 @@ fn apply_network(
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn apply_network(
+    journal: &mut Journal,
+    luid: u64,
+    params: &crate::tunnel::TunnelParams,
+    entry: &NodeEntry,
+    shared: &Arc<Shared>,
+) -> io::Result<()> {
+    use crate::netcfg::macos;
+
+    // The same order as Windows, and for the same reasons — see that function's comment. What
+    // differs is only how each step is expressed.
+    journal.apply(SysMutation::PointToPoint {
+        luid,
+        addr: params.assigned_v4,
+        peer: params.gateway_v4,
+    })?;
+
+    let node_ip = resolve_node_ipv4(entry)?;
+    let best = macos::best_route_to(node_ip)?;
+    if best.luid == luid {
+        // The physical route to the node already points at our own tunnel. That can only mean a
+        // previous run's routes are still in place, and adding more would black-hole the
+        // session entirely.
+        return Err(io::Error::other(
+            "the route to the server already points at the tunnel; refusing to add more",
+        ));
+    }
+    journal.apply(SysMutation::route(RouteSpec::host_via(
+        best.luid,
+        node_ip,
+        best.next_hop,
+        METRIC,
+    )))?;
+    shared.log(
+        Severity::Info,
+        "netcfg",
+        format!("pinned {node_ip} to {}", best.interface),
+    );
+
+    journal.apply(SysMutation::route(RouteSpec::on_link(
+        luid,
+        std::net::IpAddr::V4(params.gateway_v4),
+        32,
+        METRIC,
+    )))?;
+
+    for route in RouteSpec::default_split(luid, params.gateway_v4, METRIC) {
+        journal.apply(SysMutation::route(route))?;
+    }
+
+    // Close the IPv6 path. macOS prefers IPv6 for any host that has both, so without this a
+    // dual-stack machine sends much of its traffic straight out of the physical interface while
+    // the UI says "connected". Not fatal: a machine with IPv6 off has nothing to route, and
+    // failing the connection over it would break IPv4 for the sake of a leak that cannot occur.
+    for route in RouteSpec::blackhole_v6(luid, METRIC) {
+        if let Err(e) = journal.apply(SysMutation::route(route)) {
+            shared.log(
+                Severity::Warning,
+                "netcfg",
+                format!("could not close the IPv6 path ({e}); IPv6 traffic may bypass the tunnel"),
+            );
+        }
+    }
+
+    let servers: Vec<std::net::IpAddr> =
+        params.dns.iter().copied().map(std::net::IpAddr::V4).collect();
+    if servers.is_empty() {
+        shared.log(
+            Severity::Warning,
+            "netcfg",
+            "the server advertised no resolver; DNS will keep using your existing one",
+        );
+        return Ok(());
+    }
+
+    // Every active service, not just the one carrying traffic today: a laptop that moves from
+    // Wi-Fi to Ethernet mid-session would otherwise start resolving names outside the tunnel
+    // the moment the interface changed.
+    let services = macos::active_services()?;
+    if services.is_empty() {
+        shared.log(
+            Severity::Warning,
+            "netcfg",
+            "no active network service to set resolvers on; DNS will bypass the tunnel",
+        );
+    }
+    for service in services {
+        journal.apply(SysMutation::MacosDns {
+            service,
+            servers: servers.clone(),
+            previous: Vec::new(),
+        })?;
+    }
+    // A name looked up before the tunnel came up keeps its old answer until the TTL expires,
+    // which looks exactly like the tunnel not working.
+    macos::flush_dns_cache();
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn apply_network(
     _journal: &mut Journal,
     _luid: u64,
@@ -860,15 +968,18 @@ fn apply_network(
     _entry: &NodeEntry,
     _shared: &Arc<Shared>,
 ) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "network configuration is Windows-only"))
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "network configuration is implemented on Windows and macOS",
+    ))
 }
 
 /// The node's IPv4 address, which the host route needs.
 ///
-/// Gated because only `apply_network` calls it, and only Windows has one so far. The gate
-/// widens when macOS gets its own — the host route that keeps the tunnel's own packets off the
-/// tunnel is needed on every platform, so this is "not used yet", not "not needed".
-#[cfg(windows)]
+/// Gated because only `apply_network` calls it, and only Windows and macOS have one. The host
+/// route that keeps the tunnel's own packets off the tunnel is needed on every platform, so
+/// this is "not used yet" elsewhere, not "not needed".
+#[cfg(any(windows, target_os = "macos"))]
 fn resolve_node_ipv4(entry: &NodeEntry) -> io::Result<std::net::Ipv4Addr> {
     entry
         .endpoint
@@ -1472,6 +1583,10 @@ fn run_session(
     if let Some(dev) = device {
         drop(dev);
     }
+    // The resolvers are back, but the answers they gave are still cached and still point
+    // inside a tunnel that no longer exists.
+    #[cfg(target_os = "macos")]
+    crate::netcfg::macos::flush_dns_cache();
     shared.log(Severity::Info, "tunnel", "session closed");
     ending
 }

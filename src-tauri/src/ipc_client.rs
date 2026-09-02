@@ -165,6 +165,17 @@ impl ServiceClient {
         }
 
         let mut opened = PipeHandle::connect_client(PIPE_NAME);
+
+        // Distinct from "not there": the service is running and refused us. On Unix that means
+        // the socket's group does not include this account, which no amount of retrying fixes
+        // and which nothing else would explain.
+        if opened.as_ref().err().is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) {
+            return Err(format!(
+                "the Aegis service refused this account's connection to {}. \
+                 Reinstalling the service usually fixes it.",
+                aegis_pipe::endpoint(PIPE_NAME)
+            ));
+        }
         let absent =
             |r: &io::Result<PipeHandle>| r.as_ref().err().is_some_and(|e| e.kind() == io::ErrorKind::NotFound);
 
@@ -333,14 +344,74 @@ pub fn start_service() -> io::Result<()> {
     {
         elevated_install(&exe)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        authorized_install(&exe)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = exe;
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "starting the service from the app is only implemented on Windows",
+            "starting the service from the app is implemented on Windows and macOS",
         ))
     }
+}
+
+/// Quote a path so a POSIX shell sees it as exactly one word.
+///
+/// Single quotes, because inside them a shell expands nothing at all. The only character that
+/// needs care is a single quote itself, which cannot be escaped inside single quotes — the
+/// idiom is to close the quoting, emit an escaped quote, and reopen.
+#[cfg(target_os = "macos")]
+fn shell_quote(path: &std::path::Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
+}
+
+/// Escape a string so AppleScript reads it as one literal.
+#[cfg(target_os = "macos")]
+fn applescript_quote(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', r"\\").replace('"', "\\\""))
+}
+
+/// Run `aegis-service --install` as root, behind the system's administrator prompt.
+///
+/// # Why `osascript`
+///
+/// macOS has no `ShellExecute "runas"`. The framework answer is `SMJobBless`, which refuses to
+/// install an unsigned helper — see `crates/aegis-service/src/launchd.rs` — so until this
+/// project is signed, `do shell script ... with administrator privileges` is what is left. It
+/// shows the system's own authorization dialog and runs the command as root.
+///
+/// The command is assembled by quoting rather than by interpolation. The app can be anywhere,
+/// including a path containing spaces or an apostrophe, and a path that reaches a root shell
+/// unquoted is a command injection into that shell.
+///
+/// # Errors
+/// If the person declines the prompt, or the install itself fails.
+#[cfg(target_os = "macos")]
+fn authorized_install(exe: &std::path::Path) -> io::Result<()> {
+    use std::process::Command;
+
+    let command = format!("{} --install", shell_quote(exe));
+    let script =
+        format!("do shell script {} with administrator privileges", applescript_quote(&command));
+
+    let output = Command::new("/usr/bin/osascript").arg("-e").arg(&script).output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // -128 is AppleScript's "user cancelled". That is a decision, not a fault, and deserves a
+    // sentence rather than a stack of detail.
+    if stderr.contains("-128") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "permission was declined, so the Aegis service was not started",
+        ));
+    }
+    Err(io::Error::other(format!("could not start the service: {}", stderr.trim())))
 }
 
 /// Run `aegis-service --install` through the shell's elevation prompt.
